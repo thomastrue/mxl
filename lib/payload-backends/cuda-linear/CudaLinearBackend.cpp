@@ -514,6 +514,37 @@ namespace
     };
 
     /**
+     * Fill device memory with zeros, and wait until the fill is done.
+     *
+     * The memset functions are asynchronous with respect to the host for device memory (CUDA Runtime API, "API
+     * synchronization behavior"), so the fill may still be queued when they return. If the memory is unmapped
+     * before it runs, for example because the writer is released right after its creation, the fill writes
+     * unmapped memory: the device faults with CUDA_ERROR_ILLEGAL_ADDRESS, and every later call on the context
+     * fails. Waiting here leaves nothing of this backend queued on the allocation.
+     *
+     * The fill runs on a stream of its own that does not synchronize with the legacy default stream, so that it
+     * neither waits for the application's work on the device nor makes that work wait.
+     * \param[in] base The device address.
+     * \param[in] bytes The number of bytes.
+     * \return MXL_STATUS_OK, or the error from the fill.
+     */
+    mxlStatus clearAndWait(CUdeviceptr base, std::size_t bytes) noexcept
+    {
+        auto stream = cudaStream_t{};
+        if (auto const error = ::cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking); error != cudaSuccess)
+        {
+            return toStatus(error);
+        }
+        auto error = ::cudaMemsetAsync(reinterpret_cast<void*>(base), 0, bytes, stream);
+        if (error == cudaSuccess)
+        {
+            error = ::cudaStreamSynchronize(stream);
+        }
+        (void)::cudaStreamDestroy(stream);
+        return toStatus(error);
+    }
+
+    /**
      * Allocations of the writers in this process, by flow directory, so that readers in the same process can share
      * them. Holds weak references, so it never keeps memory alive.
      */
@@ -952,10 +983,11 @@ namespace
             return MXL_ERR_UNKNOWN;
         }
 
-        // Start from a defined state, so that readers of grains that were never written see zeros.
-        if (auto const error = ::cudaMemset(reinterpret_cast<void*>(mapped.base), 0, mapped.bytes); error != cudaSuccess)
+        // Start from a defined state, so that readers of grains that were never written see zeros. The fill is done
+        // before anything can release the allocation: the error paths below, or the writer released at once.
+        if (auto const status = clearAndWait(mapped.base, mapped.bytes); status != MXL_STATUS_OK)
         {
-            return toStatus(error);
+            return status;
         }
         if (auto const status = writeDescriptor(*instance, std::filesystem::path{stagingDir} / DESCRIPTOR_FILE_NAME); status != MXL_STATUS_OK)
         {
