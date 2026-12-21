@@ -32,6 +32,7 @@
 #include "mxl-internal/JsonUtils.hpp"
 #include "mxl-internal/Logging.hpp"
 #include "mxl-internal/PathUtils.hpp"
+#include "mxl-internal/PayloadStorage.hpp"
 
 namespace mxl::lib
 {
@@ -185,17 +186,28 @@ namespace mxl::lib
         if (auto const pos = _readers.find(*id); pos != _readers.end())
         {
             auto& v = (*pos).second;
-            v.addReference();
-            return v.get();
+            // The reader was opened for its payload options, for example for a device, so it cannot serve others.
+            if (v.payloadOptions != payloadOptions)
+            {
+                throw PayloadStorageError{
+                    MXL_ERR_CONFLICT, fmt::format("This instance already has a reader for flow '{}', opened with other payload options.", flowId)};
+            }
+            v.reader.addReference();
+            return v.reader.get();
         }
         else
         {
             auto flowData = _flowManager.openFlowWithPayloadOptions(*id, AccessMode::READ_ONLY, payloadOptions);
             auto reader = _flowIoFactory->createFlowReader(_flowManager, *id, std::move(flowData));
 
-            return (*_readers.try_emplace(pos, *id, std::move(reader))).second.get();
+            return (*_readers.try_emplace(pos, *id, std::move(reader), payloadOptions)).second.reader.get();
         }
     }
+
+    Instance::OpenReader::OpenReader(std::unique_ptr<FlowReader>&& reader, std::string payloadOptions) noexcept
+        : reader{std::move(reader)}
+        , payloadOptions{std::move(payloadOptions)}
+    {}
 
     void Instance::releaseReader(FlowReader* reader)
     {
@@ -206,7 +218,7 @@ namespace mxl::lib
             auto const lock = std::scoped_lock{_mutex};
             if (auto const pos = _readers.find(id); pos != _readers.end())
             {
-                if ((*pos).second.releaseReference())
+                if ((*pos).second.reader.releaseReference())
                 {
                     // Remove from the synchronization groups
                     for (auto& group : _syncGroups)

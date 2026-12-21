@@ -419,6 +419,66 @@ TEST_CASE("CUDA payload : Reader on a peer GPU", "[cuda payload]")
                 std::to_string(0xC3),
                 R"({"payload": {"deviceUuid": ")" + readerUuid + R"("}})",
                 "1"}) == 0);
+
+    // So does a reader in the writer's process that asks for device 1, rather than sharing the writer's mapping, which
+    // grants access to device 0 only.
+    auto readerInstance = mxlCreateInstance(domain.path().string().c_str(), "");
+    REQUIRE(readerInstance != nullptr);
+    mxlFlowReader reader = nullptr;
+    REQUIRE(mxlCreateFlowReader(readerInstance, V210_FLOW_ID, (R"({"payload": {"deviceUuid": ")" + readerUuid + R"("}})").c_str(), &reader) ==
+            MXL_STATUS_OK);
+    auto readerSlots = std::vector<mxlGrainStorage>(layout.slotCount);
+    REQUIRE(mxlFlowReaderMapSlots(reader, layout.slotCount, readerSlots.data()) == MXL_STATUS_OK);
+    auto readerLayout = mxlGrainStorageLayout{};
+    REQUIRE(mxlFlowReaderGetStorageLayout(reader, &readerLayout) == MXL_STATUS_OK);
+    REQUIRE(mxlGetCudaGrainStorageLayout(&readerLayout).deviceIndex == 1);
+    auto grainInfo = mxlGrainInfo{};
+    auto slot = std::uint32_t{0};
+    REQUIRE(mxlFlowReaderGetGrainSlot(reader, index, MXL_GRAIN_VALID_SLICES_ALL, 0U, &grainInfo, &slot) == MXL_STATUS_OK);
+    REQUIRE(mxlGetCudaGrainStorage(&readerSlots[slot]).pointer != mxlGetCudaGrainStorage(&writerSlots[slot]).pointer);
+    REQUIRE(::cudaSetDevice(1) == cudaSuccess);
+    requireDeviceBytes(mxlGetCudaGrainStorage(&readerSlots[slot]).pointer, grainInfo.grainSize, 0xC3);
+    REQUIRE(::cudaSetDevice(0) == cudaSuccess);
+    REQUIRE(mxlReleaseFlowReader(readerInstance, reader) == MXL_STATUS_OK);
+    mxlDestroyInstance(readerInstance);
+}
+
+TEST_CASE("CUDA payload : A reader in the writer's process checks the device it asks for", "[cuda payload]")
+{
+    if (mxl::tests::cuda::deviceCount() == 0)
+    {
+        SKIP("No CUDA device.");
+    }
+    auto const uuid = mxl::tests::cuda::deviceUuid(0);
+    auto const domain = Domain{};
+    auto writer = CudaWriter{domain.path(), deviceOptions(uuid)};
+    auto layout = mxlGrainStorageLayout{};
+    REQUIRE(mxlFlowWriterGetStorageLayout(writer.writer(), &layout) == MXL_STATUS_OK);
+
+    // A device that does not exist is refused, as for a reader in another process, rather than ignored because the
+    // writer's allocation is at hand.
+    auto missingInstance = mxlCreateInstance(domain.path().string().c_str(), "");
+    REQUIRE(missingInstance != nullptr);
+    mxlFlowReader missing = nullptr;
+    REQUIRE(
+        mxlCreateFlowReader(missingInstance, V210_FLOW_ID, R"({"payload": {"deviceUuid": "GPU-00000000-0000-0000-0000-000000000000"}})", &missing) ==
+        MXL_STATUS_OK);
+    auto slots = std::vector<mxlGrainStorage>(layout.slotCount);
+    REQUIRE(mxlFlowReaderMapSlots(missing, layout.slotCount, slots.data()) == MXL_ERR_INVALID_ARG);
+    REQUIRE(mxlReleaseFlowReader(missingInstance, missing) == MXL_STATUS_OK);
+    mxlDestroyInstance(missingInstance);
+
+    // Asking for the writer's own device shares the writer's allocation.
+    auto writerSlots = std::vector<mxlGrainStorage>(layout.slotCount);
+    REQUIRE(mxlFlowWriterMapSlots(writer.writer(), layout.slotCount, writerSlots.data()) == MXL_STATUS_OK);
+    auto sameInstance = mxlCreateInstance(domain.path().string().c_str(), "");
+    REQUIRE(sameInstance != nullptr);
+    mxlFlowReader same = nullptr;
+    REQUIRE(mxlCreateFlowReader(sameInstance, V210_FLOW_ID, (R"({"payload": {"deviceUuid": ")" + uuid + R"("}})").c_str(), &same) == MXL_STATUS_OK);
+    REQUIRE(mxlFlowReaderMapSlots(same, layout.slotCount, slots.data()) == MXL_STATUS_OK);
+    REQUIRE(mxlGetCudaGrainStorage(slots.data()).pointer == mxlGetCudaGrainStorage(writerSlots.data()).pointer);
+    REQUIRE(mxlReleaseFlowReader(sameInstance, same) == MXL_STATUS_OK);
+    mxlDestroyInstance(sameInstance);
 }
 
 TEST_CASE("CUDA payload : Descriptors in an unknown format are refused", "[cuda payload]")

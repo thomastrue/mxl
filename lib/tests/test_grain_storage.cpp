@@ -494,6 +494,36 @@ TEST_CASE_PERSISTENT_FIXTURE(mxl::tests::mxlDomainFixture, "Grain storage : The 
     mxlDestroyInstance(instance);
 }
 
+TEST_CASE_PERSISTENT_FIXTURE(mxl::tests::mxlDomainFixture, "Grain storage : An instance's reader keeps the payload options it was opened with",
+    "[mxl flows][grain storage]")
+{
+    auto const flows = FlowPair{domain, "data/v210_flow.json", V210_FLOW_ID};
+
+    auto instance = mxlCreateInstance(domain.string().c_str(), "");
+    REQUIRE(instance != nullptr);
+    mxlFlowReader first = nullptr;
+    REQUIRE(mxlCreateFlowReader(instance, V210_FLOW_ID, R"({"payload": {"deviceIndex": 0}})", &first) == MXL_STATUS_OK);
+
+    // The same payload options, written another way, return the same reader.
+    mxlFlowReader again = nullptr;
+    REQUIRE(mxlCreateFlowReader(instance, V210_FLOW_ID, R"({ "payload" : { "deviceIndex" : 0 } })", &again) == MXL_STATUS_OK);
+    REQUIRE(again == first);
+
+    // Other payload options, none included, are refused rather than ignored, even for a flow whose storage ignores them.
+    mxlFlowReader other = nullptr;
+    REQUIRE(mxlCreateFlowReader(instance, V210_FLOW_ID, R"({"payload": {"deviceIndex": 1}})", &other) == MXL_ERR_CONFLICT);
+    REQUIRE(mxlCreateFlowReader(instance, V210_FLOW_ID, "", &other) == MXL_ERR_CONFLICT);
+    REQUIRE(other == nullptr);
+
+    // Another instance can open the flow with other options, and so can this one once its reader is released.
+    REQUIRE(flows.reader() != nullptr);
+    REQUIRE(mxlReleaseFlowReader(instance, again) == MXL_STATUS_OK);
+    REQUIRE(mxlReleaseFlowReader(instance, first) == MXL_STATUS_OK);
+    REQUIRE(mxlCreateFlowReader(instance, V210_FLOW_ID, "", &other) == MXL_STATUS_OK);
+    REQUIRE(mxlReleaseFlowReader(instance, other) == MXL_STATUS_OK);
+    mxlDestroyInstance(instance);
+}
+
 TEST_CASE_PERSISTENT_FIXTURE(mxl::tests::mxlDomainFixture, "Grain storage : A backend flow has one writer", "[mxl flows][grain storage]")
 {
     {
