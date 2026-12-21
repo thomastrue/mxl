@@ -5,6 +5,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <ranges>
 #include <stdexcept>
 #include <string>
@@ -352,7 +353,7 @@ namespace mxl::lib
         {
             return 0U;
         }
-        auto const height = static_cast<std::size_t>(fetchAs<double>(_root, "frame_height"));
+        auto const height = fetchInteger<std::size_t>(_root, "frame_height");
         if (!_interlaced)
         {
             return height;
@@ -367,7 +368,7 @@ namespace mxl::lib
 
     std::optional<GrainGeometry> FlowParser::getVideoGrainGeometry() const
     {
-        auto const width = static_cast<std::size_t>(fetchAs<double>(_root, "frame_width"));
+        auto const width = fetchInteger<std::size_t>(_root, "frame_width");
         auto const mediaType = getMediaType();
         auto geometry = GrainGeometry{
             .payloadSize = 0U, .totalSlices = 0U, .sliceLengths = {0U, 0U, 0U, 0U}
@@ -477,15 +478,11 @@ namespace mxl::lib
     {
         if (auto const it = _root.find("channel_count"); it != _root.end())
         {
-            if (it->second.is<double>())
+            if (auto const value = jsonToInteger<std::size_t>(it->second, "channel_count"); value > 0U)
             {
-                if (auto const value = it->second.get<double>(); (value == std::trunc(value)) && (value > 0))
-                {
-                    return static_cast<std::size_t>(value);
-                }
+                return value;
             }
-            auto msg = fmt::format("Unsupported channel count: {}", it->second.is<std::string>());
-            throw std::invalid_argument{std::move(msg)};
+            throw std::invalid_argument{"Unsupported channel count: 0"};
         }
         return 1U;
     }
