@@ -2,11 +2,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "mxl/flow.h"
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <algorithm>
 #include <exception>
 #include <filesystem>
 #include <stdexcept>
 #include <string>
+#include <vector>
 #include <uuid.h>
 #include <sys/file.h>
 #include <mxl/mxl.h>
@@ -20,6 +24,90 @@ namespace
     mxl::lib::Timepoint toDeadline(std::uint64_t timeoutNs) noexcept
     {
         return currentTime(mxl::lib::Clock::Realtime) + mxl::lib::Duration{static_cast<std::int64_t>(timeoutNs)};
+    }
+
+    /** The size of version 1 of mxlGrainStorageLayout: the smallest size a caller can set in one. */
+    constexpr auto GRAIN_STORAGE_LAYOUT_V1_SIZE = std::uint32_t{512};
+    /** The size of version 1 of mxlGrainStorage: the smallest size a caller can set in one. */
+    constexpr auto GRAIN_STORAGE_V1_SIZE = std::uint32_t{256};
+    /** The version of mxlGrainStorageLayout and mxlGrainStorage that this library fills. */
+    constexpr auto GRAIN_STORAGE_VERSION = std::uint32_t{1};
+
+    static_assert(sizeof(mxlGrainStorageLayout) == GRAIN_STORAGE_LAYOUT_V1_SIZE);
+    static_assert(sizeof(mxlGrainStorage) == GRAIN_STORAGE_V1_SIZE);
+    static_assert(offsetof(mxlGrainStorageLayout, size) == offsetof(mxlGrainStorage, size));
+
+    /**
+     * Read the size a caller set in a mxlGrainStorageLayout or mxlGrainStorage, which may be of another version
+     * than this library's.
+     */
+    std::uint32_t callerSize(void const* structure) noexcept
+    {
+        auto size = std::uint32_t{};
+        std::memcpy(&size, static_cast<std::byte const*>(structure) + offsetof(mxlGrainStorage, size), sizeof(size));
+        return size;
+    }
+
+    /**
+     * Write what the library filled into a caller's structure of callerSize bytes: as much of it as fits, with the
+     * version the library fills and the caller's size, and zeros in the caller's bytes after it.
+     */
+    template<typename T>
+    void writeToCaller(T value, void* out, std::uint32_t size) noexcept
+    {
+        value.version = GRAIN_STORAGE_VERSION;
+        value.size = size;
+        auto const filled = std::min<std::size_t>(size, sizeof(T));
+        std::memcpy(out, &value, filled);
+        std::memset(static_cast<std::byte*>(out) + filled, 0, size - filled);
+    }
+
+    /** mxlFlowReaderGetStorageLayout() and mxlFlowWriterGetStorageLayout() once the flow is known. */
+    template<typename Flow>
+    mxlStatus getStorageLayout(Flow const& flow, mxlGrainStorageLayout* layout)
+    {
+        auto const size = callerSize(layout);
+        if (size < GRAIN_STORAGE_LAYOUT_V1_SIZE)
+        {
+            return MXL_ERR_INVALID_ARG;
+        }
+        writeToCaller(flow.getStorageLayout(), layout, size);
+        return MXL_STATUS_OK;
+    }
+
+    /**
+     * mxlFlowReaderMapSlots() and mxlFlowWriterMapSlots() once the flow is known. The entries of the caller's array
+     * are as large as the size set in each, which may be more than this library's mxlGrainStorage.
+     */
+    template<typename Flow>
+    mxlStatus mapSlots(Flow const& flow, std::uint32_t slotCount, mxlGrainStorage* slots)
+    {
+        void* const array = slots;
+        auto* const out = static_cast<std::byte*>(array);
+        auto const stride = callerSize(out);
+        if ((stride < GRAIN_STORAGE_V1_SIZE) || ((stride % alignof(mxlGrainStorage)) != 0U) || (slotCount != flow.getStorageLayout().slotCount))
+        {
+            return MXL_ERR_INVALID_ARG;
+        }
+        for (auto slot = std::size_t{1}; slot < slotCount; ++slot)
+        {
+            if (callerSize(out + (slot * stride)) != stride)
+            {
+                return MXL_ERR_INVALID_ARG;
+            }
+        }
+
+        // Performance: one allocation per call, which an application makes once per reader or writer.
+        auto filled = std::vector<mxlGrainStorage>(slotCount);
+        if (auto const status = flow.mapSlots(slotCount, filled.data()); status != MXL_STATUS_OK)
+        {
+            return status;
+        }
+        for (auto slot = std::size_t{0}; slot < slotCount; ++slot)
+        {
+            writeToCaller(filled[slot], out + (slot * stride), stride);
+        }
+        return MXL_STATUS_OK;
     }
 }
 
@@ -455,8 +543,7 @@ mxlStatus mxlFlowReaderGetStorageLayout(mxlFlowReader reader, mxlGrainStorageLay
         {
             if (auto const cppReader = dynamic_cast<DiscreteFlowReader*>(to_FlowReader(reader)); cppReader != nullptr)
             {
-                *layout = cppReader->getStorageLayout();
-                return MXL_STATUS_OK;
+                return getStorageLayout(*cppReader, layout);
             }
             return MXL_ERR_INVALID_FLOW_READER;
         }
@@ -488,7 +575,7 @@ mxlStatus mxlFlowReaderMapSlots(mxlFlowReader reader, uint32_t slotCount, mxlGra
         {
             if (auto const cppReader = dynamic_cast<DiscreteFlowReader*>(to_FlowReader(reader)); cppReader != nullptr)
             {
-                return cppReader->mapSlots(slotCount, slots);
+                return mapSlots(*cppReader, slotCount, slots);
             }
             return MXL_ERR_INVALID_FLOW_READER;
         }
@@ -636,8 +723,7 @@ mxlStatus mxlFlowWriterGetStorageLayout(mxlFlowWriter writer, mxlGrainStorageLay
         {
             if (auto const cppWriter = dynamic_cast<DiscreteFlowWriter*>(to_FlowWriter(writer)); cppWriter != nullptr)
             {
-                *layout = cppWriter->getStorageLayout();
-                return MXL_STATUS_OK;
+                return getStorageLayout(*cppWriter, layout);
             }
             return MXL_ERR_INVALID_FLOW_WRITER;
         }
@@ -669,7 +755,7 @@ mxlStatus mxlFlowWriterMapSlots(mxlFlowWriter writer, uint32_t slotCount, mxlGra
         {
             if (auto const cppWriter = dynamic_cast<DiscreteFlowWriter*>(to_FlowWriter(writer)); cppWriter != nullptr)
             {
-                return cppWriter->mapSlots(slotCount, slots);
+                return mapSlots(*cppWriter, slotCount, slots);
             }
             return MXL_ERR_INVALID_FLOW_WRITER;
         }

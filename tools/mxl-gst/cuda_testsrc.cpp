@@ -273,12 +273,15 @@ namespace
             }
 
             auto layout = mxlGrainStorageLayout{};
+            layout.size = sizeof(layout);
             requireMxl(::mxlFlowWriterGetStorageLayout(_writer, &layout), "mxlFlowWriterGetStorageLayout");
             if (std::string_view{layout.storageType} != MXL_PAYLOAD_STORAGE_CUDA_DEVICE_POINTER)
             {
                 fail("The flow payload is not in CUDA device memory.");
             }
-            _slots.resize(layout.slotCount);
+            auto slot = mxlGrainStorage{};
+            slot.size = sizeof(slot);
+            _slots.assign(layout.slotCount, slot);
             requireMxl(::mxlFlowWriterMapSlots(_writer, layout.slotCount, _slots.data()), "mxlFlowWriterMapSlots");
             auto const device = mxlGetCudaGrainStorageLayout(&layout);
             requireCuda(::cudaSetDevice(device.deviceIndex), "cudaSetDevice");

@@ -245,13 +245,16 @@ extern "C"
      * The layout does not change for the lifetime of a flow, so it can be read once after the flow reader or
      * writer is created.
      *
-     * The library fills all fields, including version and size.
+     * The caller sets size to sizeof(mxlGrainStorageLayout) before passing the structure to the library, which fills
+     * the other fields. A library that knows a larger version of this structure writes only the caller's size, and one
+     * that knows a smaller version sets the bytes it does not know to zero, so that the structure can grow without
+     * breaking applications built against another version of this header.
      */
     typedef struct mxlGrainStorageLayout_t
     {
-        /** Version of this structure. The only currently supported value is 1. */
+        /** Version of this structure that the library filled. Set by the library. The only version is 1. */
         uint32_t version;
-        /** Size of this structure in bytes. */
+        /** Size of this structure in bytes, as the caller knows it. Set by the caller; the library leaves it. */
         uint32_t size;
         /**
          * How the payload of the slots is stored, as the null terminated name of a storage type, such as
@@ -298,14 +301,15 @@ extern "C"
      * handles, such as file descriptors, describe a slot with one handle per plane. The library owns such
      * handles. An application that needs a handle beyond the lifetime of its reader or writer duplicates it.
      *
-     * The library fills all fields, including version and size. Only the union member that matches
+     * The caller sets size to sizeof(mxlGrainStorage) in every entry of the array before passing it to the library,
+     * which fills the other fields as described for mxlGrainStorageLayout. Only the union member that matches
      * mxlGrainStorageLayout.storageType is valid.
      */
     typedef struct mxlGrainStorage_t
     {
-        /** Version of this structure. The only currently supported value is 1. */
+        /** Version of this structure that the library filled. Set by the library. The only version is 1. */
         uint32_t version;
-        /** Size of this structure in bytes. */
+        /** Size of this structure in bytes, as the caller knows it. Set by the caller; the library leaves it. */
         uint32_t size;
         /** The slot described by this structure. */
         uint32_t slot;
@@ -664,8 +668,9 @@ extern "C"
      * Get the storage layout of the grain payloads of a discrete flow.
      *
      * \param[in] reader A valid discrete flow reader.
-     * \param[out] layout A valid pointer to a structure that receives the layout.
-     * \return MXL_STATUS_OK on success, MXL_ERR_INVALID_ARG if layout is NULL, MXL_ERR_INVALID_FLOW_READER if
+     * \param[in,out] layout A valid pointer to a structure whose size is set, which receives the layout.
+     * \return MXL_STATUS_OK on success, MXL_ERR_INVALID_ARG if layout is NULL or its size is smaller than version 1 of
+     *      mxlGrainStorageLayout, MXL_ERR_INVALID_FLOW_READER if
      *      reader is not a valid discrete flow reader, or MXL_ERR_UNSUPPORTED_OPERATION if the backend that holds the
      *      payload cannot be used in this process, for example because it is not installed. The reader can still read
      *      the flow metadata.
@@ -695,13 +700,13 @@ extern "C"
      *
      * \param[in] reader A valid discrete flow reader.
      * \param[in] slotCount The number of entries in slots. Must be equal to mxlGrainStorageLayout.slotCount.
-     * \param[out] slots A valid pointer to an array of slotCount structures. Entry i receives the description of
-     *      slot i. Handles in the descriptions are owned by the library and stay valid until the reader is
-     *      released.
-     * \return MXL_STATUS_OK on success, MXL_ERR_INVALID_ARG if slots is NULL or slotCount does not match the
-     *      layout, MXL_ERR_INVALID_FLOW_READER if reader is not a valid discrete flow reader, MXL_ERR_INVALID_STATE
-     *      if the descriptors of the storage cannot be received from the writer, for example because it is gone, or
-     *      another error code if the storage cannot be mapped in this process.
+     * \param[in,out] slots A valid pointer to an array of slotCount structures, each with its size set to the same
+     *      value. Entry i receives the description of slot i. Handles in the descriptions are owned by the library
+     *      and stay valid until the reader is released.
+     * \return MXL_STATUS_OK on success, MXL_ERR_INVALID_ARG if slots is NULL, slotCount does not match the layout, or
+     *      the sizes of the entries differ or are smaller than version 1 of mxlGrainStorage, MXL_ERR_INVALID_FLOW_READER if reader is not a valid
+     * discrete flow reader, MXL_ERR_INVALID_STATE if the descriptors of the storage cannot be received from the writer, for example because it is
+     * gone, or another error code if the storage cannot be mapped in this process.
      */
     MXL_EXPORT
     mxlStatus mxlFlowReaderMapSlots(mxlFlowReader reader, uint32_t slotCount, mxlGrainStorage* slots);
@@ -796,8 +801,9 @@ extern "C"
      * Get the storage layout of the grain payloads of a discrete flow.
      *
      * \param[in] writer A valid discrete flow writer.
-     * \param[out] layout A valid pointer to a structure that receives the layout.
-     * \return MXL_STATUS_OK on success, MXL_ERR_INVALID_ARG if layout is NULL, MXL_ERR_INVALID_FLOW_WRITER if
+     * \param[in,out] layout A valid pointer to a structure whose size is set, which receives the layout.
+     * \return MXL_STATUS_OK on success, MXL_ERR_INVALID_ARG if layout is NULL or its size is smaller than version 1 of
+     *      mxlGrainStorageLayout, MXL_ERR_INVALID_FLOW_WRITER if
      *      writer is not a valid discrete flow writer, or another error code if the storage cannot describe its layout.
      */
     MXL_EXPORT
@@ -812,12 +818,12 @@ extern "C"
      *
      * \param[in] writer A valid discrete flow writer.
      * \param[in] slotCount The number of entries in slots. Must be equal to mxlGrainStorageLayout.slotCount.
-     * \param[out] slots A valid pointer to an array of slotCount structures. Entry i receives the description of
-     *      slot i. Handles in the descriptions are owned by the library and stay valid until the writer is
-     *      released.
-     * \return MXL_STATUS_OK on success, MXL_ERR_INVALID_ARG if slots is NULL or slotCount does not match the
-     *      layout, MXL_ERR_INVALID_FLOW_WRITER if writer is not a valid discrete flow writer, or another error
-     *      code if the storage cannot be mapped in this process.
+     * \param[in,out] slots A valid pointer to an array of slotCount structures, each with its size set to the same
+     *      value. Entry i receives the description of slot i. Handles in the descriptions are owned by the library
+     *      and stay valid until the writer is released.
+     * \return MXL_STATUS_OK on success, MXL_ERR_INVALID_ARG if slots is NULL, slotCount does not match the layout, or
+     *      the sizes of the entries differ or are smaller than version 1 of mxlGrainStorage, MXL_ERR_INVALID_FLOW_WRITER if writer is not a valid
+     * discrete flow writer, or another error code if the storage cannot be mapped in this process.
      */
     MXL_EXPORT
     mxlStatus mxlFlowWriterMapSlots(mxlFlowWriter writer, uint32_t slotCount, mxlGrainStorage* slots);

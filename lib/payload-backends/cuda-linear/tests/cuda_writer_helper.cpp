@@ -121,7 +121,7 @@ int main(int argc, char** argv)
         return fail("mxlCreateFlowWriter", status);
     }
 
-    auto layout = mxlGrainStorageLayout{};
+    auto layout = mxl::tests::cuda::sizedStorageLayout();
     if (auto const status = mxlFlowWriterGetStorageLayout(writer, &layout); status != MXL_STATUS_OK)
     {
         return fail("mxlFlowWriterGetStorageLayout", status);
@@ -130,7 +130,7 @@ int main(int argc, char** argv)
     {
         return fail("cudaSetDevice", static_cast<int>(error));
     }
-    auto slots = std::vector<mxlGrainStorage>(layout.slotCount);
+    auto slots = mxl::tests::cuda::sizedSlots(layout.slotCount);
     if (auto const status = mxlFlowWriterMapSlots(writer, layout.slotCount, slots.data()); status != MXL_STATUS_OK)
     {
         return fail("mxlFlowWriterMapSlots", status);

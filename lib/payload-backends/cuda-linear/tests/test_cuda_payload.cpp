@@ -241,7 +241,7 @@ TEST_CASE("CUDA payload : Writer and reader in one process", "[cuda payload]")
     REQUIRE(writer.configInfo().common.payloadLocation == 0U);
     REQUIRE(writer.configInfo().common.deviceIndex == -1);
 
-    auto layout = mxlGrainStorageLayout{};
+    auto layout = mxl::tests::cuda::sizedStorageLayout();
     REQUIRE(mxlFlowWriterGetStorageLayout(writer.writer(), &layout) == MXL_STATUS_OK);
     REQUIRE(std::string_view{layout.storageType} == MXL_PAYLOAD_STORAGE_CUDA_DEVICE_POINTER);
     auto const device = mxlGetCudaGrainStorageLayout(&layout);
@@ -252,7 +252,7 @@ TEST_CASE("CUDA payload : Writer and reader in one process", "[cuda payload]")
     REQUIRE(std::memcmp(device.deviceUuid, properties.uuid.bytes, sizeof(device.deviceUuid)) == 0);
 
     // Slots are device memory, 256-byte aligned.
-    auto writerSlots = std::vector<mxlGrainStorage>(layout.slotCount);
+    auto writerSlots = mxl::tests::cuda::sizedSlots(layout.slotCount);
     REQUIRE(mxlFlowWriterMapSlots(writer.writer(), layout.slotCount, writerSlots.data()) == MXL_STATUS_OK);
     for (auto const& slot : writerSlots)
     {
@@ -275,7 +275,7 @@ TEST_CASE("CUDA payload : Writer and reader in one process", "[cuda payload]")
     REQUIRE(readerInstance != nullptr);
     mxlFlowReader reader = nullptr;
     REQUIRE(mxlCreateFlowReader(readerInstance, V210_FLOW_ID, "", &reader) == MXL_STATUS_OK);
-    auto readerSlots = std::vector<mxlGrainStorage>(layout.slotCount);
+    auto readerSlots = mxl::tests::cuda::sizedSlots(layout.slotCount);
     REQUIRE(mxlFlowReaderMapSlots(reader, layout.slotCount, readerSlots.data()) == MXL_STATUS_OK);
 
     auto slot = std::uint32_t{0};
@@ -320,9 +320,9 @@ TEST_CASE("CUDA payload : Reader in another process", "[cuda payload]")
     auto const domain = Domain{};
     auto writer = CudaWriter{domain.path(), deviceOptions(uuid)};
 
-    auto layout = mxlGrainStorageLayout{};
+    auto layout = mxl::tests::cuda::sizedStorageLayout();
     REQUIRE(mxlFlowWriterGetStorageLayout(writer.writer(), &layout) == MXL_STATUS_OK);
-    auto writerSlots = std::vector<mxlGrainStorage>(layout.slotCount);
+    auto writerSlots = mxl::tests::cuda::sizedSlots(layout.slotCount);
     REQUIRE(mxlFlowWriterMapSlots(writer.writer(), layout.slotCount, writerSlots.data()) == MXL_STATUS_OK);
     auto const index = writer.writeGrain(writerSlots, 0x5C);
 
@@ -347,9 +347,9 @@ TEST_CASE("CUDA payload : A refused second writer leaves the first writer's payl
     auto const domain = Domain{};
     auto writer = CudaWriter{domain.path(), deviceOptions(uuid)};
 
-    auto layout = mxlGrainStorageLayout{};
+    auto layout = mxl::tests::cuda::sizedStorageLayout();
     REQUIRE(mxlFlowWriterGetStorageLayout(writer.writer(), &layout) == MXL_STATUS_OK);
-    auto writerSlots = std::vector<mxlGrainStorage>(layout.slotCount);
+    auto writerSlots = mxl::tests::cuda::sizedSlots(layout.slotCount);
     REQUIRE(mxlFlowWriterMapSlots(writer.writer(), layout.slotCount, writerSlots.data()) == MXL_STATUS_OK);
     auto const index = writer.writeGrain(writerSlots, 0x6D);
 
@@ -378,7 +378,7 @@ TEST_CASE("CUDA payload : A refused second writer leaves the first writer's payl
     REQUIRE(readerInstance != nullptr);
     auto reader = mxlFlowReader{nullptr};
     REQUIRE(mxlCreateFlowReader(readerInstance, V210_FLOW_ID, "", &reader) == MXL_STATUS_OK);
-    auto readerSlots = std::vector<mxlGrainStorage>(layout.slotCount);
+    auto readerSlots = mxl::tests::cuda::sizedSlots(layout.slotCount);
     REQUIRE(mxlFlowReaderMapSlots(reader, layout.slotCount, readerSlots.data()) == MXL_STATUS_OK);
     for (auto i = std::size_t{0}; i < readerSlots.size(); ++i)
     {
@@ -406,9 +406,9 @@ TEST_CASE("CUDA payload : Reader on a peer GPU", "[cuda payload]")
     auto const domain = Domain{};
     auto writer = CudaWriter{domain.path(), deviceOptions(writerUuid)};
 
-    auto layout = mxlGrainStorageLayout{};
+    auto layout = mxl::tests::cuda::sizedStorageLayout();
     REQUIRE(mxlFlowWriterGetStorageLayout(writer.writer(), &layout) == MXL_STATUS_OK);
-    auto writerSlots = std::vector<mxlGrainStorage>(layout.slotCount);
+    auto writerSlots = mxl::tests::cuda::sizedSlots(layout.slotCount);
     REQUIRE(mxlFlowWriterMapSlots(writer.writer(), layout.slotCount, writerSlots.data()) == MXL_STATUS_OK);
     auto const index = writer.writeGrain(writerSlots, 0xC3);
 
@@ -452,7 +452,7 @@ TEST_CASE("CUDA payload : Descriptors in an unknown format are refused", "[cuda 
     mxlFlowReader reader = nullptr;
     REQUIRE(mxlCreateFlowReader(instance, V210_FLOW_ID, "", &reader) == MXL_STATUS_OK);
     auto const grainCount = writer.configInfo().discrete.grainCount;
-    auto slots = std::vector<mxlGrainStorage>(grainCount);
+    auto slots = mxl::tests::cuda::sizedSlots(grainCount);
     REQUIRE(mxlFlowReaderMapSlots(reader, grainCount, slots.data()) == MXL_ERR_UNSUPPORTED_OPERATION);
 
     REQUIRE(mxlReleaseFlowReader(instance, reader) == MXL_STATUS_OK);

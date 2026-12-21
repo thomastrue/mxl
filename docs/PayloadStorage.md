@@ -37,12 +37,14 @@ It also gains these functions:
 
 A reader that handles any storage type works like this:
 
-1. Create the reader, and read the layout with `mxlFlowReaderGetStorageLayout`.
-2. Call `mxlFlowReaderMapSlots` with an array of `slotCount` entries. The library does all the work needed to access the payload in this process, such as importing device memory or receiving file descriptors.
+1. Create the reader, and read the layout with `mxlFlowReaderGetStorageLayout`, into a `mxlGrainStorageLayout` whose `size` it set to `sizeof(mxlGrainStorageLayout)`.
+2. Call `mxlFlowReaderMapSlots` with an array of `slotCount` entries, each with its `size` set to `sizeof(mxlGrainStorage)`. The library does all the work needed to access the payload in this process, such as importing device memory or receiving file descriptors.
 3. Set up its own per-slot resources from the array, for example Vulkan imports, V4L2 buffers or CUDA surface objects, and keep them in a table indexed by slot.
 4. In the read loop, call `mxlFlowReaderGetGrainSlot`, and look the returned slot up in its table. The per-grain call only runs the ring buffer logic. It does not touch the payload storage.
 
 A writer works the same way with `mxlFlowWriterMapSlots` and `mxlFlowWriterOpenGrainSlot`. The slot is always `index % slotCount`, but applications use the value the library returns, so that the mapping stays defined by the library.
+
+The caller sets the size of both structures, as it knows them, and the library fills the rest, with the version it filled in `version`. So either structure can grow in a later version of the header: a library writes no more than the caller's size, steps through the array of slots by it, and sets the bytes of a larger structure it does not know to zero. A size smaller than version 1 of the structure, or entries of the array whose sizes differ, are refused with `MXL_ERR_INVALID_ARG`.
 
 The arrays the application keeps are copies that it owns. Handles in them, such as file descriptors, are owned by the library and stay valid until the reader or writer is released. If a read returns `MXL_ERR_FLOW_INVALID`, for example because the writer recreated the flow, the descriptions are stale: the application releases the reader, creates a new one and maps it again.
 
