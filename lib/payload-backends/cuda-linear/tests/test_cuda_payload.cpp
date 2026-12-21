@@ -4,13 +4,16 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 #include <cuda_runtime_api.h>
+#include <dlfcn.h>
 #include <spawn.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -386,6 +389,74 @@ TEST_CASE("CUDA payload : A refused second writer leaves the first writer's payl
     }
     REQUIRE(mxlReleaseFlowReader(readerInstance, reader) == MXL_STATUS_OK);
     mxlDestroyInstance(readerInstance);
+}
+
+namespace
+{
+    /** cuCtxGetCurrent() of the CUDA driver, which these tests do not link: CUresult (*)(CUcontext*). */
+    using CtxGetCurrentFn = int (*)(void**);
+
+    /** \return cuCtxGetCurrent() from libcuda.so.1, or nullptr if it cannot be loaded. */
+    CtxGetCurrentFn loadCtxGetCurrent()
+    {
+        static auto* const library = ::dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
+        return (library != nullptr) ? reinterpret_cast<CtxGetCurrentFn>(::dlsym(library, "cuCtxGetCurrent")) : nullptr;
+    }
+}
+
+TEST_CASE("CUDA payload : The backend leaves the application's current context as it was", "[cuda payload]")
+{
+    if (mxl::tests::cuda::deviceCount() == 0)
+    {
+        SKIP("No CUDA device.");
+    }
+    auto const getCurrent = loadCtxGetCurrent();
+    REQUIRE(getCurrent != nullptr);
+    auto const uuid = mxl::tests::cuda::deviceUuid(0);
+    auto const domain = Domain{};
+    auto const flowDef = readFile(std::filesystem::path{MXL_TEST_DATA_DIR} / "v210_flow.json");
+
+    // A new thread has no current context. Each call of a writer's and a reader's life, which the backend serves with
+    // the device's primary context, must leave it so. Catch2 assertions are not thread safe, so the thread only records.
+    constexpr auto STEPS = std::size_t{6};
+    auto statuses = std::array<mxlStatus, STEPS>{};
+    auto contexts = std::array<void*, STEPS>{};
+    auto contextBefore = reinterpret_cast<void*>(1);
+    auto thread = std::thread{[&]()
+        {
+            (void)getCurrent(&contextBefore);
+            auto step = std::size_t{0};
+            auto record = [&](mxlStatus status)
+            {
+                statuses[step] = status;
+                (void)getCurrent(&contexts[step]);
+                ++step;
+            };
+            auto* const instance = mxlCreateInstance(domain.path().string().c_str(), "");
+            auto* const readerInstance = mxlCreateInstance(domain.path().string().c_str(), "");
+            mxlFlowWriter writer = nullptr;
+            record(mxlCreateFlowWriter(instance, flowDef.c_str(), deviceOptions(uuid).c_str(), &writer, nullptr, nullptr));
+            auto layout = mxlGrainStorageLayout{};
+            record(mxlFlowWriterGetStorageLayout(writer, &layout));
+            auto slots = std::vector<mxlGrainStorage>(layout.slotCount);
+            record(mxlFlowWriterMapSlots(writer, layout.slotCount, slots.data()));
+            mxlFlowReader reader = nullptr;
+            record(mxlCreateFlowReader(readerInstance, V210_FLOW_ID, "", &reader));
+            record(mxlFlowReaderMapSlots(reader, layout.slotCount, slots.data()));
+            (void)mxlReleaseFlowReader(readerInstance, reader);
+            record(mxlReleaseFlowWriter(instance, writer));
+            mxlDestroyInstance(readerInstance);
+            mxlDestroyInstance(instance);
+        }};
+    thread.join();
+
+    REQUIRE(contextBefore == nullptr);
+    for (auto step = std::size_t{0}; step < STEPS; ++step)
+    {
+        CAPTURE(step);
+        REQUIRE(statuses[step] == MXL_STATUS_OK);
+        REQUIRE(contexts[step] == nullptr);
+    }
 }
 
 TEST_CASE("CUDA payload : Reader on a peer GPU", "[cuda payload]")

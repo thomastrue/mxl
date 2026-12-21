@@ -160,6 +160,7 @@ How the memory is shared:
 - A reader in another process receives the descriptor when the application calls `mxlFlowReaderMapSlots`, and imports it with `cuMemImportFromShareableHandle`. Opening the reader makes no CUDA call.
 - A reader on another GPU maps the allocation through peer access, if `cudaDeviceCanAccessPeer` allows it. Otherwise mapping returns `MXL_ERR_UNSUPPORTED_OPERATION`.
 - A reader in the writer's own process shares the writer's allocation through a registry inside the process. The allocation is reference counted, so it stays valid for such a reader after the writer is released.
+- The backend works in the primary context of each device, the one the CUDA runtime uses. It makes that context current only for the duration of each call, and restores the context that was current before, so an application's current context and device are as it left them. Each mapping of the allocation holds a reference to the device's primary context, which is released when the mapping is, so the backend keeps no context alive once its flows are released. A reader that enabled peer access keeps the owner's primary context, in which peer access lives, for the life of the process.
 
 The commit contract: device work that writes a grain must be complete before the writer calls `mxlFlowWriterCommitGrain`, for example after `cudaStreamSynchronize` or `cudaEventSynchronize`. A reader can use a slot as soon as `mxlFlowReaderGetGrainSlot` returns it.
 
