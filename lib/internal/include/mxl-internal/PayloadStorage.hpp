@@ -116,6 +116,16 @@ namespace mxl::lib
         virtual mxlGrainStorage slotStorage(std::size_t slot) const = 0;
 
         /**
+         * Host address of the payload of one slot, for the pointer API. Only called on storage of the type
+         * MXL_PAYLOAD_STORAGE_HOST_POINTER, for every grain read or written, so implementations keep it cheap.
+         * \param[in] slot The slot. Must be less than slotCount().
+         * \return The host address of the first payload byte of the slot.
+         * \throws std::out_of_range if slot is not less than slotCount().
+         */
+        [[nodiscard]]
+        virtual std::uint8_t* hostPayload(std::size_t slot) const = 0;
+
+        /**
          * Complete the storage layout of the flow.
          *
          * The caller passes a default layout: version, size, storage type, slot count and plane count set, and
@@ -185,6 +195,10 @@ namespace mxl::lib
         /** \see PayloadStorage::slotStorage() */
         [[nodiscard]]
         mxlGrainStorage slotStorage(std::size_t slot) const override;
+
+        /** \see PayloadStorage::hostPayload() */
+        [[nodiscard]]
+        std::uint8_t* hostPayload(std::size_t slot) const override;
 
         /**
          * \see PayloadStorage::describeLayout()

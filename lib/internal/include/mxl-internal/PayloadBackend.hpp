@@ -207,6 +207,14 @@ namespace mxl::lib
         mxlGrainStorage slotStorage(std::size_t slot) const override;
 
         /**
+         * \see PayloadStorage::hostPayload()
+         * Asks the backend for the description of the slot, as slotStorage() does.
+         * \throws PayloadStorageError as slotStorage().
+         */
+        [[nodiscard]]
+        std::uint8_t* hostPayload(std::size_t slot) const override;
+
+        /**
          * \see PayloadStorage::describeLayout()
          * \throws PayloadStorageError if the backend cannot describe the layout.
          */
@@ -295,6 +303,13 @@ namespace mxl::lib
          */
         [[nodiscard]]
         mxlGrainStorage slotStorage(std::size_t slot) const override;
+
+        /**
+         * \see PayloadStorage::hostPayload()
+         * \throws PayloadStorageError always.
+         */
+        [[nodiscard]]
+        std::uint8_t* hostPayload(std::size_t slot) const override;
 
         /**
          * \see PayloadStorage::describeLayout()

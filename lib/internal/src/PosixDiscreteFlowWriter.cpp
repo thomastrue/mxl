@@ -87,7 +87,7 @@ namespace mxl::lib
         {
             return MXL_ERR_UNKNOWN;
         }
-        if (_flowData->payloadStorage().type() != MXL_PAYLOAD_STORAGE_HOST_POINTER)
+        if (!_flowData->hasHostPayload())
         {
             return MXL_ERR_UNSUPPORTED_OPERATION;
         }
@@ -96,7 +96,7 @@ namespace mxl::lib
         auto const result = openGrainImpl(in_index, out_grainInfo, &slot);
         if (result == MXL_STATUS_OK)
         {
-            *out_payload = static_cast<std::uint8_t*>(_flowData->payloadStorage().slotStorage(slot).host.pointer);
+            *out_payload = _flowData->payloadStorage().hostPayload(slot);
         }
         return result;
     }

@@ -202,12 +202,12 @@ namespace mxl::lib
 
     bool PosixDiscreteFlowReader::hasHostPayload() const
     {
-        return _flowData->payloadStorage().type() == MXL_PAYLOAD_STORAGE_HOST_POINTER;
+        return _flowData->hasHostPayload();
     }
 
     std::uint8_t* PosixDiscreteFlowReader::hostPayloadAt(std::size_t in_slot) const
     {
-        return static_cast<std::uint8_t*>(_flowData->payloadStorage().slotStorage(in_slot).host.pointer);
+        return _flowData->payloadStorage().hostPayload(in_slot);
     }
 
     mxlStatus PosixDiscreteFlowReader::getGrainImpl(std::uint64_t in_index, std::uint16_t in_minValidSlices, mxlGrainInfo* out_grainInfo,

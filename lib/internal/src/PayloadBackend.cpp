@@ -505,6 +505,11 @@ namespace mxl::lib
         return result;
     }
 
+    std::uint8_t* PluginPayloadStorage::hostPayload(std::size_t slot) const
+    {
+        return static_cast<std::uint8_t*>(slotStorage(slot).host.pointer);
+    }
+
     void PluginPayloadStorage::describeLayout(mxlGrainStorageLayout& layout) const
     {
         if (auto const status = _api->describeLayout(_instance, &layout); status != MXL_STATUS_OK)
@@ -540,6 +545,11 @@ namespace mxl::lib
     }
 
     mxlGrainStorage UnavailablePayloadStorage::slotStorage(std::size_t) const
+    {
+        throw PayloadStorageError{_status, _reason};
+    }
+
+    std::uint8_t* UnavailablePayloadStorage::hostPayload(std::size_t) const
     {
         throw PayloadStorageError{_status, _reason};
     }

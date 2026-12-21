@@ -98,6 +98,13 @@ namespace
         }
 
         /** Not used by these tests. */
+        [[nodiscard]]
+        std::uint8_t* hostPayload(std::size_t) const override
+        {
+            throw std::logic_error{"Not implemented."};
+        }
+
+        /** Not used by these tests. */
         void mapSlots() const override
         {}
 
