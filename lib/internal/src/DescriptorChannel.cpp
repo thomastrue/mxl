@@ -3,15 +3,18 @@
 
 #include "mxl-internal/DescriptorChannel.hpp"
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <system_error>
 #include <utility>
+#include <vector>
 #include <fcntl.h>
 #include <poll.h>
 #include <unistd.h>
@@ -28,14 +31,29 @@ namespace mxl::lib
         /** Identifies the messages of the channel. The characters "MXLD" in little-endian order. */
         constexpr auto CHANNEL_MAGIC = std::uint32_t{0x444C584DU};
 
-        /** Version of the channel protocol. */
-        constexpr auto CHANNEL_VERSION = std::uint32_t{1U};
+        /** Version of the channel protocol. Version 2 names the flow instance in the request. */
+        constexpr auto CHANNEL_VERSION = std::uint32_t{2U};
+
+        /** Reply status: the descriptors follow. */
+        constexpr auto STATUS_OK = std::uint32_t{0U};
+
+        /** Reply status: the server serves another instance of the flow than the request names. No descriptors. */
+        constexpr auto STATUS_OTHER_FLOW = std::uint32_t{1U};
 
         /** Most descriptors in one message. The kernel accepts up to 253 (SCM_MAX_FD). */
         constexpr auto DESCRIPTORS_PER_MESSAGE = std::size_t{250U};
 
-        /** How long one send or receive on a connection may block. */
-        constexpr auto IO_TIMEOUT_SECONDS = 5;
+        /**
+         * How long a client's connect, send or receive may block, and how long the server keeps a connection open,
+         * from its accept to the end of its reply.
+         */
+        constexpr auto IO_TIMEOUT = std::chrono::seconds{5};
+
+        /** Most connections the server serves at once. Others wait in the listen backlog. */
+        constexpr auto MAX_CLIENTS = std::size_t{64U};
+
+        /** How long the server stops accepting after accept() ran out of descriptors or memory. */
+        constexpr auto ACCEPT_RETRY_DELAY = std::chrono::milliseconds{100};
 
 #ifdef __linux__
         /** Flags for opening the directory of the socket, only to find the socket in it. */
@@ -80,19 +98,23 @@ namespace mxl::lib
         }
 
         /**
-         * Accept a connection whose socket is closed on exec and does not raise SIGPIPE.
-         * \param[in] listener The listening socket.
-         * \return The connected socket, or an empty object on error.
+         * Accept a connection whose socket is non-blocking, closed on exec, and does not raise SIGPIPE.
+         * \param[in] listener The listening socket, non-blocking.
+         * \return The connected socket, or an empty object on error, with errno set.
          */
         UniqueFd acceptClient(int listener) noexcept
         {
 #ifdef __linux__
-            return UniqueFd{::accept4(listener, nullptr, nullptr, SOCK_CLOEXEC)};
+            return UniqueFd{::accept4(listener, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK)};
 #else
             auto result = UniqueFd{::accept(listener, nullptr, nullptr)};
-            setCloseOnExec(result.get());
-            auto const on = 1;
-            ::setsockopt(result.get(), SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
+            if (result.get() >= 0)
+            {
+                setCloseOnExec(result.get());
+                ::fcntl(result.get(), F_SETFL, ::fcntl(result.get(), F_GETFL) | O_NONBLOCK);
+                auto const on = 1;
+                ::setsockopt(result.get(), SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
+            }
             return result;
 #endif
         }
@@ -118,6 +140,8 @@ namespace mxl::lib
         {
             std::uint32_t magic;
             std::uint32_t version;
+            std::uint64_t flowDevice; ///< The device of the data file of the flow the client opened.
+            std::uint64_t flowInode;  ///< The inode of that file.
         };
 
         /** The header of each reply message. The descriptors travel in the control data. */
@@ -127,6 +151,8 @@ namespace mxl::lib
             std::uint32_t version;
             std::uint32_t total;  ///< Number of descriptors in the whole reply.
             std::uint32_t offset; ///< Index of the first descriptor of this message in the whole reply.
+            std::uint32_t status; ///< STATUS_OK, or STATUS_OTHER_FLOW.
+            std::uint32_t reserved;
         };
 
         /**
@@ -173,15 +199,28 @@ namespace mxl::lib
         }
 
         /**
-         * Set the send and receive timeouts of a connected socket.
+         * Set the send and receive timeouts of a client's socket. Set before connect(), they bound it too: "Timeouts
+         * only have effect for system calls that perform socket I/O (e.g., accept(2), connect(2), ...)", and a connect
+         * that times out returns EINPROGRESS (socket(7), SO_RCVTIMEO and SO_SNDTIMEO). On Linux, a connect blocks
+         * while the server's listen backlog is full.
          * \param[in] fd The socket.
          */
         void setTimeouts(int fd) noexcept
         {
             auto timeout = timeval{};
-            timeout.tv_sec = IO_TIMEOUT_SECONDS;
+            timeout.tv_sec = static_cast<decltype(timeout.tv_sec)>(IO_TIMEOUT.count());
             ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
             ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+        }
+
+        /**
+         * \param[in] until A time.
+         * \return The milliseconds from now until then, rounded up, at least 0.
+         */
+        int millisecondsUntil(std::chrono::steady_clock::time_point until) noexcept
+        {
+            auto const left = std::chrono::ceil<std::chrono::milliseconds>(until - std::chrono::steady_clock::now()).count();
+            return static_cast<int>(std::clamp<decltype(left)>(left, 0, std::numeric_limits<int>::max()));
         }
 
         /** A control message buffer large enough for one message's descriptors, aligned for cmsghdr. */
@@ -274,7 +313,8 @@ namespace mxl::lib
         // The mode is set on the file. fchmod() on the socket would only change the socket's inode in the kernel.
         struct stat bound{};
         if ((::fstatat(_directory.get(), _socketName.c_str(), &bound, AT_SYMLINK_NOFOLLOW) != 0) ||
-            (::fchmodat(_directory.get(), _socketName.c_str(), mode, 0) != 0) || (::listen(_listener.get(), 16) != 0))
+            (::fchmodat(_directory.get(), _socketName.c_str(), mode, 0) != 0) || (::listen(_listener.get(), 16) != 0) ||
+            (::fcntl(_listener.get(), F_SETFL, ::fcntl(_listener.get(), F_GETFL) | O_NONBLOCK) != 0))
         {
             auto const error = errno;
             ::unlinkat(_directory.get(), _socketName.c_str(), 0);
@@ -282,6 +322,7 @@ namespace mxl::lib
         }
         _socketDevice = static_cast<std::uint64_t>(bound.st_dev);
         _socketInode = static_cast<std::uint64_t>(bound.st_ino);
+        _flow = FileIdentity{.device = static_cast<std::uint64_t>(reference.st_dev), .inode = static_cast<std::uint64_t>(reference.st_ino)};
 
         _thread = std::thread{[this]()
             {
@@ -316,13 +357,33 @@ namespace mxl::lib
 
     void DescriptorServer::serve() noexcept
     {
-        auto fds = std::array<pollfd, 2>{
-            pollfd{.fd = _listener.get(), .events = POLLIN, .revents = 0},
-            pollfd{.fd = _stopRead.get(), .events = POLLIN, .revents = 0},
-        };
+        auto clients = std::vector<Client>{};
+        clients.reserve(MAX_CLIENTS);
+        auto fds = std::vector<pollfd>{};
+        fds.reserve(MAX_CLIENTS + 2U);
+        auto acceptRetryAt = std::chrono::steady_clock::time_point{};
         while (true)
         {
-            if (::poll(fds.data(), fds.size(), -1) < 0)
+            auto const now = std::chrono::steady_clock::now();
+
+            // Close the connections whose time is up.
+            std::erase_if(clients, [&](Client const& client) { return client.deadline <= now; });
+
+            // The stop pipe, the listener while there is room and accept() is not paused, then every client.
+            fds.clear();
+            fds.push_back(pollfd{.fd = _stopRead.get(), .events = POLLIN, .revents = 0});
+            auto const accepting = (clients.size() < MAX_CLIENTS) && (acceptRetryAt <= now);
+            fds.push_back(pollfd{.fd = accepting ? _listener.get() : -1, .events = POLLIN, .revents = 0});
+            // Without room, accepting resumes when a client is done, which wakes the poll anyway.
+            auto wakeAt = (acceptRetryAt > now) ? acceptRetryAt : std::chrono::steady_clock::time_point::max();
+            for (auto const& client : clients)
+            {
+                fds.push_back(pollfd{.fd = client.socket.get(), .events = static_cast<short>(client.replying ? POLLOUT : POLLIN), .revents = 0});
+                wakeAt = std::min(wakeAt, client.deadline);
+            }
+            auto const timeout = (wakeAt == std::chrono::steady_clock::time_point::max()) ? -1 : millisecondsUntil(wakeAt);
+
+            if (::poll(fds.data(), fds.size(), timeout) < 0)
             {
                 if (errno == EINTR)
                 {
@@ -331,41 +392,102 @@ namespace mxl::lib
                 MXL_ERROR("The payload descriptor server stopped: {}", std::strerror(errno));
                 return;
             }
-            if ((fds[1].revents & POLLIN) != 0)
+            if ((fds[0].revents & POLLIN) != 0)
             {
                 return;
             }
-            if ((fds[0].revents & POLLIN) != 0)
+
+            // Serve the clients that are ready, before accepting new ones, which shifts nothing in fds.
+            auto ready = std::vector<bool>(clients.size(), false);
+            for (auto i = std::size_t{0}; i < clients.size(); ++i)
             {
-                if (auto client = acceptClient(_listener.get()); client.get() >= 0)
-                {
-                    serveClient(client.get());
-                }
+                ready[i] = (fds[i + 2U].revents != 0);
+            }
+            auto index = std::size_t{0};
+            std::erase_if(clients, [&](Client& client) { return ready[index++] && !serveClient(client); });
+
+            if ((fds[1].revents & POLLIN) != 0)
+            {
+                acceptClients(clients, acceptRetryAt);
             }
         }
     }
 
-    void DescriptorServer::serveClient(int client) const noexcept
+    void DescriptorServer::acceptClients(std::vector<Client>& clients, std::chrono::steady_clock::time_point& out_retryAt) const noexcept
     {
-        setTimeouts(client);
-
-        auto request = Request{};
-        if ((::recv(client, &request, sizeof(request), MSG_WAITALL) != static_cast<ssize_t>(sizeof(request))) || (request.magic != CHANNEL_MAGIC) ||
-            (request.version != CHANNEL_VERSION))
+        while (clients.size() < MAX_CLIENTS)
         {
-            MXL_WARN("Ignoring an invalid request on the payload descriptor socket.");
-            return;
+            auto socket = acceptClient(_listener.get());
+            if (socket.get() < 0)
+            {
+                switch (errno)
+                {
+                    case EINTR:
+                    case ECONNABORTED: continue;
+                    case EMFILE:
+                    case ENFILE:
+                    case ENOBUFS:
+                    case ENOMEM:
+                        // The connection stays in the backlog, so the listener stays readable: polling it again at
+                        // once would spin until a descriptor is free.
+                        out_retryAt = std::chrono::steady_clock::now() + ACCEPT_RETRY_DELAY;
+                        return;
+                    default: return;
+                }
+            }
+            auto client = Client{};
+            client.socket = std::move(socket);
+            client.deadline = std::chrono::steady_clock::now() + IO_TIMEOUT;
+            // The request is usually there already.
+            if (serveClient(client))
+            {
+                clients.push_back(std::move(client));
+            }
+        }
+    }
+
+    bool DescriptorServer::serveClient(Client& client) const noexcept
+    {
+        static_assert(sizeof(Request) <= sizeof(Client::request), "The request buffer is too small.");
+        while (!client.replying)
+        {
+            auto const received = ::recv(client.socket.get(), client.request + client.requestBytes, sizeof(Request) - client.requestBytes, 0);
+            if (received < 0)
+            {
+                return (errno == EAGAIN) || (errno == EWOULDBLOCK) || (errno == EINTR);
+            }
+            if (received == 0)
+            {
+                // The client went away.
+                return false;
+            }
+            client.requestBytes += static_cast<std::size_t>(received);
+            if (client.requestBytes == sizeof(Request))
+            {
+                auto request = Request{};
+                std::memcpy(&request, client.request, sizeof(request));
+                if ((request.magic != CHANNEL_MAGIC) || (request.version != CHANNEL_VERSION))
+                {
+                    MXL_WARN("Ignoring an invalid request on the payload descriptor socket.");
+                    return false;
+                }
+                client.otherFlow = (FileIdentity{.device = request.flowDevice, .inode = request.flowInode} != _flow);
+                client.replying = true;
+            }
         }
 
-        auto offset = std::size_t{0};
+        // A client of another flow instance gets one message without descriptors.
+        auto const total = client.otherFlow ? std::size_t{0} : _descriptors.size();
         do
         {
-            auto const count = std::min(DESCRIPTORS_PER_MESSAGE, _descriptors.size() - offset);
+            auto const count = std::min(DESCRIPTORS_PER_MESSAGE, total - client.sent);
             auto header = ReplyHeader{
                 .magic = CHANNEL_MAGIC,
                 .version = CHANNEL_VERSION,
-                .total = static_cast<std::uint32_t>(_descriptors.size()),
-                .offset = static_cast<std::uint32_t>(offset),
+                .total = static_cast<std::uint32_t>(total),
+                .offset = static_cast<std::uint32_t>(client.sent),
+                .status = client.otherFlow ? STATUS_OTHER_FLOW : STATUS_OK,
+                .reserved = 0U,
             };
             auto data = iovec{.iov_base = &header, .iov_len = sizeof(header)};
             auto control = ControlBuffer{};
@@ -380,19 +502,32 @@ namespace mxl::lib
                 cmsg->cmsg_level = SOL_SOCKET;
                 cmsg->cmsg_type = SCM_RIGHTS;
                 cmsg->cmsg_len = CMSG_LEN(sizeof(int) * count);
-                std::memcpy(CMSG_DATA(cmsg), _descriptors.data() + offset, sizeof(int) * count);
+                std::memcpy(CMSG_DATA(cmsg), _descriptors.data() + client.sent, sizeof(int) * count);
             }
-            if (::sendmsg(client, &message, SEND_FLAGS) != static_cast<ssize_t>(sizeof(header)))
+            auto const sent = ::sendmsg(client.socket.get(), &message, SEND_FLAGS);
+            if (sent < 0)
             {
+                if ((errno == EAGAIN) || (errno == EWOULDBLOCK) || (errno == EINTR))
+                {
+                    // Sent once the socket has room again.
+                    return true;
+                }
                 MXL_WARN("Cannot send payload descriptors to a reader: {}", std::strerror(errno));
-                return;
+                return false;
             }
-            offset += count;
+            if (sent != static_cast<ssize_t>(sizeof(header)))
+            {
+                // A stream socket sends a message of this size whole or not at all, unless it fails.
+                MXL_WARN("Cannot send payload descriptors to a reader: a reply was cut short.");
+                return false;
+            }
+            client.sent += count;
         }
-        while (offset < _descriptors.size());
+        while (client.sent < total);
+        return false;
     }
 
-    std::vector<UniqueFd> receiveDescriptors(std::filesystem::path const& socketPath)
+    std::vector<UniqueFd> receiveDescriptors(std::filesystem::path const& socketPath, FileIdentity const& flow)
     {
         auto const socket = makeSocket();
         if (socket.get() < 0)
@@ -400,14 +535,26 @@ namespace mxl::lib
             throw std::system_error{errno, std::generic_category(), "Cannot create a socket to receive payload descriptors."};
         }
         auto const address = makeAddress(socketPath);
-        if (::connect(socket.get(), reinterpret_cast<sockaddr const*>(&address.address), sizeof(address.address)) != 0)
-        {
-            throw std::system_error{errno, std::generic_category(), "Cannot connect to the payload descriptor socket " + socketPath.string()};
-        }
         setTimeouts(socket.get());
+        while (::connect(socket.get(), reinterpret_cast<sockaddr const*>(&address.address), sizeof(address.address)) != 0)
+        {
+            if (errno == EINTR)
+            {
+                continue;
+            }
+            // EINPROGRESS: the timeout ran out, for example while the server's listen backlog stayed full.
+            auto const error = (errno == EINPROGRESS) ? ETIMEDOUT : errno;
+            throw std::system_error{error, std::generic_category(), "Cannot connect to the payload descriptor socket " + socketPath.string()};
+        }
 
-        auto const request = Request{.magic = CHANNEL_MAGIC, .version = CHANNEL_VERSION};
-        if (::send(socket.get(), &request, sizeof(request), SEND_FLAGS) != static_cast<ssize_t>(sizeof(request)))
+        auto const request = Request{.magic = CHANNEL_MAGIC, .version = CHANNEL_VERSION, .flowDevice = flow.device, .flowInode = flow.inode};
+        auto sent = ssize_t{0};
+        do
+        {
+            sent = ::send(socket.get(), &request, sizeof(request), SEND_FLAGS);
+        }
+        while ((sent < 0) && (errno == EINTR));
+        if (sent != static_cast<ssize_t>(sizeof(request)))
         {
             throw std::system_error{errno, std::generic_category(), "Cannot request payload descriptors."};
         }
@@ -425,7 +572,12 @@ namespace mxl::lib
             message.msg_control = control.bytes;
             message.msg_controllen = sizeof(control.bytes);
 
-            auto const received = ::recvmsg(socket.get(), &message, RECEIVE_FLAGS);
+            auto received = ssize_t{0};
+            do
+            {
+                received = ::recvmsg(socket.get(), &message, RECEIVE_FLAGS);
+            }
+            while ((received < 0) && (errno == EINTR));
             if (received < 0)
             {
                 throw std::system_error{errno, std::generic_category(), "Cannot receive payload descriptors."};
@@ -448,9 +600,15 @@ namespace mxl::lib
                 }
             }
 
+            if ((received == static_cast<ssize_t>(sizeof(header))) && (header.magic == CHANNEL_MAGIC) && (header.version == CHANNEL_VERSION) &&
+                (header.status == STATUS_OTHER_FLOW))
+            {
+                throw OtherFlowInstanceError{
+                    "The writer serving " + socketPath.string() + " serves another instance of the flow: it was deleted and created again."};
+            }
             if ((received != static_cast<ssize_t>(sizeof(header))) || ((message.msg_flags & MSG_CTRUNC) != 0) || (header.magic != CHANNEL_MAGIC) ||
-                (header.version != CHANNEL_VERSION) || (header.offset != firstNew) || ((firstNew > 0U) && (header.total != total)) ||
-                (result.size() > header.total))
+                (header.version != CHANNEL_VERSION) || (header.status != STATUS_OK) || (header.offset != firstNew) ||
+                ((firstNew > 0U) && (header.total != total)) || (result.size() > header.total))
             {
                 throw std::runtime_error{"Received an invalid reply on the payload descriptor socket " + socketPath.string()};
             }

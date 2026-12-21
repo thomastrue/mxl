@@ -58,4 +58,9 @@ namespace mxl::lib
     {
         return _flow.makeExclusive();
     }
+
+    std::optional<FileIdentity> FlowData::fileIdentity() const noexcept
+    {
+        return _flow.fileIdentity();
+    }
 }

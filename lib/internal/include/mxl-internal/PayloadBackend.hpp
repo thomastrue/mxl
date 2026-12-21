@@ -18,6 +18,7 @@
 #include <mxl/mxl.h>
 #include <mxl/platform.h>
 #include "DescriptorChannel.hpp"
+#include "FileIdentity.hpp"
 #include "GrainGeometry.hpp"
 #include "PayloadBackendAbi.h"
 #include "PayloadStorage.hpp"
@@ -224,9 +225,11 @@ namespace mxl::lib
          * \param[in] instance The backend instance. Ownership passes to the new object.
          * \param[in] slotCount The number of slots of the flow.
          * \param[in] readerFlowDir The published flow directory for a reader's storage, or an empty path for a writer's.
+         * \param[in] readerFlow The identity of the data file of the flow a reader opened, which it names when it
+         *      receives the descriptors.
          */
         PluginPayloadStorage(mxlPayloadBackendApi const& api, mxlPayloadBackendInstance instance, std::size_t slotCount,
-            std::filesystem::path readerFlowDir) noexcept;
+            std::filesystem::path readerFlowDir, FileIdentity readerFlow) noexcept;
 
         /** \return true if the backend shares its storage through descriptors. */
         [[nodiscard]]
@@ -254,6 +257,8 @@ namespace mxl::lib
         std::size_t _slotCount;
         /** The published flow directory of a reader, empty for a writer. */
         std::filesystem::path _readerFlowDir;
+        /** The identity of the data file of the flow a reader opened. */
+        FileIdentity _readerFlow;
         /** Serves the writer's descriptors. Destroyed before the backend instance, whose descriptors it serves. */
         std::unique_ptr<DescriptorServer> _server;
         /** Serializes receiving the descriptors. */

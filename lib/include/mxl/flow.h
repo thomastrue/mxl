@@ -687,8 +687,10 @@ extern "C"
      *
      * For storage that is shared as file descriptors, this is when the reader receives them from the writer, through
      * the socket payload.sock in the flow directory. The writer serves them until it is released, so mapping needs
-     * the writer: if it is gone, this function returns MXL_ERR_INVALID_STATE. Once mapped, the descriptions stay valid
-     * until the reader is released, whatever happens to the writer.
+     * the writer: if it is gone, this function returns MXL_ERR_INVALID_STATE. It returns MXL_ERR_INVALID_STATE too if
+     * the flow was deleted and created again with the same ID since the reader opened it: the new flow's writer does
+     * not serve a reader of the old one, whose grain headers do not describe its payload. Once mapped, the
+     * descriptions stay valid until the reader is released, whatever happens to the writer.
      *
      * If the flow becomes invalid (MXL_ERR_FLOW_INVALID), for example because its writer recreated it, the slot
      * descriptions and any handles in them are stale. Release the reader, create a new one and map it again.
@@ -700,7 +702,8 @@ extern "C"
      *      released.
      * \return MXL_STATUS_OK on success, MXL_ERR_INVALID_ARG if slots is NULL or slotCount does not match the
      *      layout, MXL_ERR_INVALID_FLOW_READER if reader is not a valid discrete flow reader, MXL_ERR_INVALID_STATE
-     *      if the descriptors of the storage cannot be received from the writer, for example because it is gone, or
+     *      if the descriptors of the storage cannot be received from the writer, for example because it is gone or the
+     *      flow was created again since the reader opened it, or
      *      another error code if the storage cannot be mapped in this process.
      */
     MXL_EXPORT

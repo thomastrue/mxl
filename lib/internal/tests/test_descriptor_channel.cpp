@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2025 Contributors to the Media eXchange Layer project.
 // SPDX-License-Identifier: Apache-2.0
 
+#include <chrono>
 #include <cstddef>
 #include <cstring>
 #include <filesystem>
@@ -117,6 +118,33 @@ namespace
     }
 
     /**
+     * \param[in] socketPath A socket in a flow directory.
+     * \return The identity of the flow's data file next to it, made by makeReference(), or a null identity if there
+     *      is none.
+     */
+    FileIdentity flowOf(fs::path const& socketPath)
+    {
+        return fileIdentityOf(socketPath.parent_path() / "data").value_or(FileIdentity{});
+    }
+
+    /**
+     * Connect to a socket without sending anything, as a stalled or hostile client does.
+     * \param[in] path The socket.
+     * \return The connected socket.
+     */
+    UniqueFd connectSilently(fs::path const& path)
+    {
+        auto fd = UniqueFd{::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)};
+        REQUIRE(fd.get() >= 0);
+        auto address = sockaddr_un{};
+        address.sun_family = AF_UNIX;
+        REQUIRE(path.string().size() < sizeof(address.sun_path));
+        std::memcpy(address.sun_path, path.c_str(), path.string().size() + 1U);
+        REQUIRE(::connect(fd.get(), reinterpret_cast<sockaddr const*>(&address), sizeof(address)) == 0);
+        return fd;
+    }
+
+    /**
      * \param[in] files Descriptors.
      * \return Their numbers.
      */
@@ -142,7 +170,7 @@ TEST_CASE("Descriptor channel: a reader receives every descriptor, in order", "[
 
     for (auto attempt = 0; attempt < 2; ++attempt)
     {
-        auto const received = receiveDescriptors(socketPath);
+        auto const received = receiveDescriptors(socketPath, flowOf(socketPath));
         REQUIRE(received.size() == files.size());
         for (auto i = std::size_t{0}; i < files.size(); ++i)
         {
@@ -176,7 +204,7 @@ TEST_CASE("Descriptor channel: an empty set", "[descriptor channel]")
     auto const socketPath = directory.path / PAYLOAD_SOCKET_FILE_NAME;
     auto const server = DescriptorServer{socketPath, {}, makeReference(directory.path, 0644)};
 
-    REQUIRE(receiveDescriptors(socketPath).empty());
+    REQUIRE(receiveDescriptors(socketPath, flowOf(socketPath)).empty());
 }
 
 #ifdef __linux__
@@ -190,7 +218,7 @@ TEST_CASE("Descriptor channel: paths longer than a socket address", "[descriptor
 
     auto const files = openFiles(3);
     auto const server = DescriptorServer{socketPath, numbers(files), makeReference(longDirectory, 0644)};
-    auto const received = receiveDescriptors(socketPath);
+    auto const received = receiveDescriptors(socketPath, flowOf(socketPath));
     REQUIRE(received.size() == 3U);
     REQUIRE(sameFile(received[2].get(), files[2].get()));
 }
@@ -209,7 +237,7 @@ TEST_CASE("Descriptor channel: the socket survives renaming its directory", "[de
         auto const server = DescriptorServer{staging / PAYLOAD_SOCKET_FILE_NAME, numbers(files), makeReference(staging, 0644)};
         fs::rename(staging, published);
 
-        auto const received = receiveDescriptors(published / PAYLOAD_SOCKET_FILE_NAME);
+        auto const received = receiveDescriptors(published / PAYLOAD_SOCKET_FILE_NAME, flowOf(published / PAYLOAD_SOCKET_FILE_NAME));
         REQUIRE(received.size() == 2U);
         REQUIRE(sameFile(received[0].get(), files[0].get()));
     }
@@ -225,18 +253,18 @@ TEST_CASE("Descriptor channel: no server", "[descriptor channel]")
     auto const reference = makeReference(directory.path, 0644);
 
     // No socket at all.
-    REQUIRE_THROWS_AS(receiveDescriptors(socketPath), std::system_error);
+    REQUIRE_THROWS_AS(receiveDescriptors(socketPath, flowOf(socketPath)), std::system_error);
 
     // A server that stopped removes its socket.
     {
         auto const server = DescriptorServer{socketPath, {}, reference};
     }
     REQUIRE_FALSE(fs::exists(fs::symlink_status(socketPath)));
-    REQUIRE_THROWS_AS(receiveDescriptors(socketPath), std::system_error);
+    REQUIRE_THROWS_AS(receiveDescriptors(socketPath, flowOf(socketPath)), std::system_error);
 
     // A writer that died leaves its socket, on which nobody listens.
     bindStaleSocket(socketPath);
-    REQUIRE_THROWS_AS(receiveDescriptors(socketPath), std::system_error);
+    REQUIRE_THROWS_AS(receiveDescriptors(socketPath, flowOf(socketPath)), std::system_error);
 
     // The path is taken, so a second server cannot bind it.
     REQUIRE_THROWS_AS(DescriptorServer(socketPath, {}, reference), std::system_error);
@@ -254,4 +282,76 @@ TEST_CASE("Descriptor channel: a server removes only its own socket", "[descript
         bindStaleSocket(socketPath);
     }
     REQUIRE(fs::exists(fs::symlink_status(socketPath)));
+}
+
+TEST_CASE("Descriptor channel: a client that sends nothing holds up nobody", "[descriptor channel]")
+{
+    auto const directory = TempDirectory{};
+    auto const socketPath = directory.path / PAYLOAD_SOCKET_FILE_NAME;
+    auto const files = openFiles(2);
+    auto const start = std::chrono::steady_clock::now();
+    {
+        auto const server = DescriptorServer{socketPath, numbers(files), makeReference(directory.path, 0644)};
+        auto const silent = connectSilently(socketPath);
+
+        // Other readers are served at once, well before the silent client's connection times out.
+        for (auto i = 0; i < 10; ++i)
+        {
+            REQUIRE(receiveDescriptors(socketPath, flowOf(socketPath)).size() == 2U);
+        }
+        REQUIRE(std::chrono::steady_clock::now() - start < std::chrono::seconds{2});
+    }
+    // Stopping the server does not wait for the silent client either.
+    REQUIRE(std::chrono::steady_clock::now() - start < std::chrono::seconds{2});
+}
+
+#ifdef __linux__
+TEST_CASE("Descriptor channel: a reader gives up when the listen backlog stays full", "[descriptor channel]")
+{
+    // A listener that accepts nothing, with the smallest backlog, which one pending connection fills.
+    auto const directory = TempDirectory{};
+    auto const socketPath = directory.path / PAYLOAD_SOCKET_FILE_NAME;
+    auto const listener = UniqueFd{::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)};
+    REQUIRE(listener.get() >= 0);
+    auto address = sockaddr_un{};
+    address.sun_family = AF_UNIX;
+    std::memcpy(address.sun_path, socketPath.c_str(), socketPath.string().size() + 1U);
+    REQUIRE(::bind(listener.get(), reinterpret_cast<sockaddr const*>(&address), sizeof(address)) == 0);
+    REQUIRE(::listen(listener.get(), 0) == 0);
+    auto pending = std::vector<UniqueFd>{};
+    for (auto i = 0; i < 2; ++i)
+    {
+        auto fd = UniqueFd{::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0)};
+        REQUIRE(fd.get() >= 0);
+        if (::connect(fd.get(), reinterpret_cast<sockaddr const*>(&address), sizeof(address)) != 0)
+        {
+            REQUIRE(errno == EAGAIN);
+            break;
+        }
+        pending.push_back(std::move(fd));
+    }
+
+    auto const start = std::chrono::steady_clock::now();
+    REQUIRE_THROWS_AS(receiveDescriptors(socketPath, flowOf(socketPath)), std::system_error);
+    REQUIRE(std::chrono::steady_clock::now() - start < std::chrono::seconds{10});
+}
+#endif
+
+TEST_CASE("Descriptor channel: a reader of another flow instance is refused", "[descriptor channel]")
+{
+    auto const directory = TempDirectory{};
+    auto const socketPath = directory.path / PAYLOAD_SOCKET_FILE_NAME;
+    auto const reference = makeReference(directory.path, 0644);
+    auto const files = openFiles(2);
+
+    // The reader opened an earlier instance of the flow, whose data file was another.
+    auto const earlier = fileIdentityOf(files[1].get());
+    REQUIRE(earlier.has_value());
+    REQUIRE(earlier != fileIdentityOf(reference));
+
+    auto const server = DescriptorServer{socketPath, numbers(files), reference};
+    REQUIRE_THROWS_AS(receiveDescriptors(socketPath, *earlier), OtherFlowInstanceError);
+
+    // A reader of the instance the writer serves still gets the descriptors.
+    REQUIRE(receiveDescriptors(socketPath, flowOf(socketPath)).size() == 2U);
 }

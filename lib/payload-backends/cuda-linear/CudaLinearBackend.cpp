@@ -24,19 +24,20 @@
  * in the writer's process.
  */
 
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <array>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <new>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -558,8 +559,27 @@ namespace
     };
 
     /**
-     * Allocations of the writers in this process, by flow directory, so that readers in the same process can share
+     * Identifies one instance of a flow: the device and inode of its data file (mxlPayloadBackendFlowInfo). A flow
+     * deleted and created again with the same ID, in the same directory, has another.
+     */
+    struct FlowInstance
+    {
+        std::uint64_t device{0}; ///< mxlPayloadBackendFlowInfo::flowDataDevice.
+        std::uint64_t inode{0};  ///< mxlPayloadBackendFlowInfo::flowDataInode.
+
+        [[nodiscard]]
+        friend constexpr auto operator<=>(FlowInstance const&, FlowInstance const&) noexcept = default;
+    };
+
+    /**
+     * Allocations of the writers in this process, by flow instance, so that readers in the same process can share
      * them. Holds weak references, so it never keeps memory alive.
+     *
+     * Keying by instance rather than by flow directory keeps two cases apart. A writer that libmxl refuses because
+     * the flow already has one has run prepare() for its own data file, which is never published, so it cannot take
+     * the place of the flow's writer. A flow created again after its writer was released, while a reader still holds
+     * the old allocation, gets an entry of its own: its readers share the new allocation, and a reader of the old
+     * instance keeps the allocation its grain headers describe.
      */
     class LocalRegistry
     {
@@ -572,27 +592,22 @@ namespace
         }
 
         /**
-         * Record a writer's allocation, unless another writer's allocation for the flow is still alive.
-         *
-         * A writer that libmxl refuses because the flow already has one has run prepare() too, and its allocation
-         * is released with it. Keeping the live entry leaves readers sharing the allocation of the flow's writer.
-         * \param[in] key The canonical flow directory.
+         * Record a writer's allocation, and forget the allocations that are no longer alive.
+         * \param[in] key The flow instance.
          * \param[in] allocation The writer's allocation.
          */
-        void publish(std::string const& key, std::shared_ptr<Allocation> const& allocation)
+        void publish(FlowInstance const& key, std::shared_ptr<Allocation> const& allocation)
         {
             auto const lock = std::lock_guard{_mutex};
-            if (auto& entry = _entries[key]; entry.expired())
-            {
-                entry = allocation;
-            }
+            std::erase_if(_entries, [](auto const& entry) { return entry.second.expired(); });
+            _entries[key] = allocation;
         }
 
         /**
-         * \param[in] key The canonical flow directory.
+         * \param[in] key The flow instance.
          * \return The writer's allocation if it is still alive, otherwise null.
          */
-        std::shared_ptr<Allocation> lookup(std::string const& key)
+        std::shared_ptr<Allocation> lookup(FlowInstance const& key)
         {
             auto const lock = std::lock_guard{_mutex};
             auto const it = _entries.find(key);
@@ -602,17 +617,17 @@ namespace
     private:
         /** Protects _entries. */
         std::mutex _mutex;
-        /** Allocations by canonical flow directory. */
-        std::unordered_map<std::string, std::weak_ptr<Allocation>> _entries;
+        /** Allocations by flow instance. */
+        std::map<FlowInstance, std::weak_ptr<Allocation>> _entries;
     };
 
     /**
-     * \param[in] dir A flow directory, which may not exist yet.
+     * \param[in] info The flow.
      * \return The key of the flow in the local registry.
      */
-    std::string registryKey(std::filesystem::path const& dir)
+    FlowInstance registryKey(mxlPayloadBackendFlowInfo const& info) noexcept
     {
-        return std::filesystem::weakly_canonical(dir).string();
+        return FlowInstance{.device = info.flowDataDevice, .inode = info.flowDataInode};
     }
 
     /**
@@ -620,7 +635,7 @@ namespace
      */
     struct Instance
     {
-        std::string registryKey;                ///< Canonical final flow directory.
+        FlowInstance registryKey;               ///< The flow instance.
         std::filesystem::path descriptorPath;   ///< Path of payload.cuda.json in the published flow.
         std::uint32_t slotCount{0};             ///< Number of slots.
         std::uint64_t grainPayloadSize{0};      ///< Payload size of one grain.
@@ -945,7 +960,7 @@ namespace
 
         try
         {
-            instance->registryKey = registryKey(finalDir);
+            instance->registryKey = registryKey(*info);
             instance->descriptorPath = std::filesystem::path{finalDir} / DESCRIPTOR_FILE_NAME;
         }
         catch (...)
@@ -1018,7 +1033,7 @@ namespace
         }
         try
         {
-            instance->registryKey = registryKey(flowDir);
+            instance->registryKey = registryKey(*info);
             instance->descriptorPath = std::filesystem::path{flowDir} / DESCRIPTOR_FILE_NAME;
         }
         catch (...)

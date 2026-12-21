@@ -46,6 +46,8 @@ namespace
             .format = MXL_DATA_FORMAT_VIDEO,
             .reserved = 0U,
             .flowDefinition = R"({"format": "urn:x-nmos:format:video", "media_type": "video/v210"})",
+            .flowDataDevice = 1U,
+            .flowDataInode = 1U,
         };
     }
 

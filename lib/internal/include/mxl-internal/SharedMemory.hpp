@@ -5,8 +5,10 @@
 
 #include <cstddef>
 #include <new>
+#include <optional>
 #include <stdexcept>
 #include <utility>
+#include <mxl-internal/FileIdentity.hpp>
 #include <mxl-internal/Logging.hpp>
 #include <mxl/platform.h>
 
@@ -61,6 +63,13 @@ namespace mxl::lib
          * Update the attributes of the file
          */
         void touch();
+
+        /**
+         * \return The identity of the mapped file, or nothing if this instance does not currently represent a valid
+         *      mapping.
+         */
+        [[nodiscard]]
+        std::optional<FileIdentity> fileIdentity() const noexcept;
 
         constexpr void swap(SharedMemoryBase& other) noexcept;
 
