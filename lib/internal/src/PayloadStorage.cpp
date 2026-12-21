@@ -82,13 +82,16 @@ namespace mxl::lib
 
     HostPayloadStorage::HostPayloadStorage(DiscreteFlowData& flowData)
         : _slotPayloads{}
+        , _slotCapacities{}
     {
         auto const count = flowData.grainCount();
         _slotPayloads.reserve(count);
+        _slotCapacities.reserve(count);
         for (auto slot = std::size_t{0}; slot < count; ++slot)
         {
             // The payload directly follows the grain header in the grain segment.
             _slotPayloads.push_back(&flowData.grainAt(slot)->header + 1);
+            _slotCapacities.push_back(flowData.mappedPayloadSizeAt(slot));
         }
     }
 
@@ -112,6 +115,11 @@ namespace mxl::lib
         auto result = makeSlotStorageHeader(slot);
         result.host.pointer = _slotPayloads[slot];
         return result;
+    }
+
+    std::size_t HostPayloadStorage::slotCapacity(std::size_t slot) const noexcept
+    {
+        return (slot < _slotCapacities.size()) ? _slotCapacities[slot] : 0U;
     }
 
     void HostPayloadStorage::describeLayout(mxlGrainStorageLayout& /*layout*/) const

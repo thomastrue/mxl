@@ -44,6 +44,7 @@
 #include <picojson/wrapper.h>
 #include <mxl/dataformat.h>
 #include <mxl/platform.h>
+#include "mxl-internal/JsonUtils.hpp"
 #include "mxl-internal/PayloadBackendAbi.h"
 #include "CudaDriverApi.hpp"
 
@@ -670,7 +671,7 @@ namespace
         try
         {
             auto value = picojson::value{};
-            if ((options == nullptr) || !picojson::parse(value, std::string{options}).empty() || !value.is<picojson::object>())
+            if ((options == nullptr) || !mxl::lib::parseJson(value, options).empty() || !value.is<picojson::object>())
             {
                 return MXL_ERR_INVALID_ARG;
             }
@@ -744,8 +745,12 @@ namespace
             {
                 return MXL_ERR_NOT_FOUND;
             }
+            // Read one byte more than parseJson() accepts, so that it reports a file that is too large.
+            auto content = std::string(mxl::lib::JsonLimits{}.maxInputSize + 1U, '\0');
+            in.read(content.data(), static_cast<std::streamsize>(content.size()));
+            content.resize(static_cast<std::size_t>(in.gcount()));
             auto value = picojson::value{};
-            if (!picojson::parse(value, in).empty() || !value.is<picojson::object>())
+            if (!mxl::lib::parseJson(value, content).empty() || !value.is<picojson::object>())
             {
                 return MXL_ERR_INVALID_STATE;
             }

@@ -34,13 +34,18 @@ namespace mxl::lib
         mxlGrainInfo const* grainInfoAt(std::size_t i) const noexcept;
 
         /// Return the number of payload bytes mapped after the header of grain i, or 0 if i is out of range.
+        std::size_t mappedPayloadSizeAt(std::size_t i) const noexcept;
+
+        /// Return the number of payload bytes that slot i holds, as its payload storage reports it, or 0 if i is out of
+        /// range or no storage was set. Readers and writers refuse a grain whose grainSize is larger.
         std::size_t grainPayloadCapacityAt(std::size_t i) const noexcept;
 
         /**
          * Set the storage that holds the grain payloads. The flow manager calls this once all grains are mapped.
+         * Records the capacity of every slot, so that grainPayloadCapacityAt() does not call the storage.
          * \param[in] storage The payload storage. Replaces any previously set storage.
          */
-        void setPayloadStorage(std::unique_ptr<PayloadStorage>&& storage) noexcept;
+        void setPayloadStorage(std::unique_ptr<PayloadStorage>&& storage);
 
         /**
          * Accessor for the storage that holds the grain payloads.
@@ -76,6 +81,8 @@ namespace mxl::lib
          * a storage may refer to the grain segments.
          */
         std::unique_ptr<PayloadStorage> _payloadStorage;
+        /** The capacity of each slot, from _payloadStorage, indexed by slot. */
+        std::vector<std::size_t> _slotCapacities;
     };
 
     /**************************************************************************/
@@ -86,6 +93,7 @@ namespace mxl::lib
         : FlowData{std::move(flowSegement)}
         , _grains{}
         , _payloadStorage{}
+        , _slotCapacities{}
     {
         _grains.reserve(flowInfo()->config.discrete.grainCount);
     }
@@ -94,6 +102,7 @@ namespace mxl::lib
         : FlowData{flowFilePath, mode, lockMode}
         , _grains{}
         , _payloadStorage{}
+        , _slotCapacities{}
     {
         _grains.reserve(flowInfo()->config.discrete.grainCount);
     }
@@ -149,24 +158,34 @@ namespace mxl::lib
         return nullptr;
     }
 
-    inline std::size_t DiscreteFlowData::grainPayloadCapacityAt(std::size_t i) const noexcept
+    inline std::size_t DiscreteFlowData::mappedPayloadSizeAt(std::size_t i) const noexcept
     {
         if (i < _grains.size())
         {
-            if ((flowInfo() != nullptr) && (flowInfo()->version == FLOW_DATA_VERSION_PAYLOAD_BACKEND))
-            {
-                // Backend flows store only the header in the grain file; the payload size is in the header.
-                return _grains[i].get()->header.info.grainSize;
-            }
             auto const mapped = _grains[i].mappedSize();
             return (mapped > sizeof(Grain)) ? (mapped - sizeof(Grain)) : 0U;
         }
         return 0U;
     }
 
-    inline void DiscreteFlowData::setPayloadStorage(std::unique_ptr<PayloadStorage>&& storage) noexcept
+    inline std::size_t DiscreteFlowData::grainPayloadCapacityAt(std::size_t i) const noexcept
     {
+        return (i < _slotCapacities.size()) ? _slotCapacities[i] : 0U;
+    }
+
+    inline void DiscreteFlowData::setPayloadStorage(std::unique_ptr<PayloadStorage>&& storage)
+    {
+        auto capacities = std::vector<std::size_t>{};
+        if (storage)
+        {
+            capacities.reserve(_grains.size());
+            for (auto slot = std::size_t{0}; slot < _grains.size(); ++slot)
+            {
+                capacities.push_back(storage->slotCapacity(slot));
+            }
+        }
         _payloadStorage = std::move(storage);
+        _slotCapacities = std::move(capacities);
     }
 
     inline PayloadStorage const& DiscreteFlowData::payloadStorage() const

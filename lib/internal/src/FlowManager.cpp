@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "mxl-internal/FlowManager.hpp"
+#include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <ios>
+#include <iterator>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -159,15 +161,17 @@ namespace mxl::lib
     namespace
     {
         /** Version of the payload descriptor format written by this SDK. */
-        constexpr auto PAYLOAD_DESCRIPTOR_VERSION = 1.0;
+        constexpr auto PAYLOAD_DESCRIPTOR_VERSION = 2.0;
 
         /**
          * Contents of the payload descriptor of a flow.
          */
         struct PayloadDescriptor
         {
-            std::string backend;     ///< The backend that holds the payload.
-            std::string storageType; ///< The storage type the backend reported.
+            std::string backend;            ///< The backend that holds the payload.
+            std::string storageType;        ///< The storage type the backend reported.
+            std::uint64_t grainPayloadSize; ///< The size in bytes of the payload of one grain, which every slot holds.
+            std::uint32_t slicesPerGrain;   ///< The number of slices in a grain.
         };
 
         /**
@@ -175,13 +179,18 @@ namespace mxl::lib
          * \param[in] flowDir The temporary flow directory.
          * \param[in] storageSpec The storage requested by the writer.
          * \param[in] storageType The storage type the backend reports.
+         * \param[in] grainPayloadSize The size in bytes of the payload of one grain, which the backend stores in every slot.
+         * \param[in] slicesPerGrain The number of slices in a grain.
          */
-        void writePayloadDescriptor(std::filesystem::path const& flowDir, PayloadStorageSpec const& storageSpec, std::string_view storageType)
+        void writePayloadDescriptor(std::filesystem::path const& flowDir, PayloadStorageSpec const& storageSpec, std::string_view storageType,
+            std::uint64_t grainPayloadSize, std::uint32_t slicesPerGrain)
         {
             auto root = picojson::object{};
             root["version"] = picojson::value{PAYLOAD_DESCRIPTOR_VERSION};
             root["backend"] = picojson::value{storageSpec.backend};
             root["storageType"] = picojson::value{std::string{storageType}};
+            root["grainPayloadSize"] = picojson::value{static_cast<double>(grainPayloadSize)};
+            root["slicesPerGrain"] = picojson::value{static_cast<double>(slicesPerGrain)};
 
             auto const path = makePayloadDescriptorFilePath(flowDir);
             if (auto out = std::ofstream{path, std::ios::out | std::ios::trunc}; out)
@@ -211,7 +220,10 @@ namespace mxl::lib
                 throw PayloadStorageError{MXL_ERR_INVALID_STATE, fmt::format("The flow has no readable payload descriptor at {}.", path.string())};
             }
 
-            auto const text = std::string{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
+            // Read one byte more than parseJson() accepts, so that it reports a file that is too large.
+            auto text = std::string(JsonLimits{}.maxInputSize + 1U, '\0');
+            in.read(text.data(), static_cast<std::streamsize>(text.size()));
+            text.resize(static_cast<std::size_t>(in.gcount()));
             auto parsed = picojson::value{};
             auto const error = parseJson(parsed, text);
             if (!error.empty() || !parsed.is<picojson::object>())
@@ -233,15 +245,27 @@ namespace mxl::lib
 
             auto const backend = root.find("backend");
             auto const storageType = root.find("storageType");
+            auto const grainPayloadSize = root.find("grainPayloadSize");
+            auto const slicesPerGrain = root.find("slicesPerGrain");
             if ((backend == root.end()) || !backend->second.is<std::string>() || (storageType == root.end()) ||
-                !storageType->second.is<std::string>() || !isValidStorageTypeName(storageType->second.get<std::string>()))
+                !storageType->second.is<std::string>() || !isValidStorageTypeName(storageType->second.get<std::string>()) ||
+                (grainPayloadSize == root.end()) || (slicesPerGrain == root.end()))
             {
                 throw PayloadStorageError{MXL_ERR_INVALID_STATE, fmt::format("The payload descriptor at {} is incomplete.", path.string())};
             }
-            return PayloadDescriptor{
-                .backend = backend->second.get<std::string>(),
-                .storageType = storageType->second.get<std::string>(),
-            };
+            try
+            {
+                return PayloadDescriptor{
+                    .backend = backend->second.get<std::string>(),
+                    .storageType = storageType->second.get<std::string>(),
+                    .grainPayloadSize = jsonToInteger<std::uint64_t>(grainPayloadSize->second, "grainPayloadSize"),
+                    .slicesPerGrain = jsonToInteger<std::uint32_t>(slicesPerGrain->second, "slicesPerGrain"),
+                };
+            }
+            catch (std::invalid_argument const& e)
+            {
+                throw PayloadStorageError{MXL_ERR_INVALID_STATE, fmt::format("The payload descriptor at {} is invalid: {}", path.string(), e.what())};
+            }
         }
 
         /**
@@ -431,14 +455,13 @@ namespace mxl::lib
             gInfo.size = sizeof gInfo;
         }
 
-        flowData->setPayloadStorage(std::make_unique<HostPayloadStorage>(*flowData));
-
         auto const finalDir = makeFlowDirectoryName(_mxlDomain, uuidString);
         if (backendApi != nullptr)
         {
             // The backend allocates and writes its files while the flow is still in the temporary directory, so
             // that the flow is complete when it is published.
-            writePayloadDescriptor(tempDirectory, storageSpec, backendApi->storageType);
+            writePayloadDescriptor(
+                tempDirectory, storageSpec, backendApi->storageType, grainPayloadSize, static_cast<std::uint32_t>(grainNumOfSlices));
             auto const backendInfo = makeBackendFlowInfo(info, grainNumOfSlices, AccessMode::READ_WRITE, grainPayloadSize, flowDef);
             flowData->setPayloadStorage(PluginPayloadStorage::prepare(*backendApi, backendInfo, storageSpec.backendOptions, tempDirectory, finalDir));
         }
@@ -451,6 +474,7 @@ namespace mxl::lib
         {
             return {true, std::move(flowData)};
         }
+
         // Another writer created the flow first. Release the storage prepared for it before opening the existing one.
         flowData.reset();
         auto existingFlowData = dynamic_pointer_cast<DiscreteFlowData>(openFlow(flowId, AccessMode::READ_WRITE));
@@ -706,11 +730,12 @@ namespace mxl::lib
 
         // The payload is held by a backend. Opening must not require the backend's device, so a backend that cannot
         // be loaded here leaves the flow readable for its metadata, and payload access reports why.
+        // The geometry comes from the payload descriptor, which is written once when the flow is created. The grain
+        // headers are not used for it, since any process that can write to the flow can change them at any time.
         auto const descriptor = readPayloadDescriptor(flowDir);
-        auto const grainPayloadSize = (grainCount > 0U) ? flowData->grainInfoAt(0)->grainSize : 0U;
-        auto const slicesPerGrain = (grainCount > 0U) ? flowData->grainInfoAt(0)->totalSlices : 0U;
         auto const flowDef = readFlowDefinition(flowDir);
-        auto const backendInfo = makeBackendFlowInfo(*flowData->flowInfo(), slicesPerGrain, flowData->accessMode(), grainPayloadSize, flowDef);
+        auto const backendInfo = makeBackendFlowInfo(
+            *flowData->flowInfo(), descriptor.slicesPerGrain, flowData->accessMode(), descriptor.grainPayloadSize, flowDef);
         mxlPayloadBackendApi const* api = nullptr;
         try
         {
@@ -719,8 +744,8 @@ namespace mxl::lib
         catch (std::exception const& e)
         {
             MXL_WARN("The payload of flow {} cannot be accessed in this process: {}", flowDir.string(), e.what());
-            flowData->setPayloadStorage(
-                std::make_unique<UnavailablePayloadStorage>(descriptor.storageType, grainCount, MXL_ERR_UNSUPPORTED_OPERATION, e.what()));
+            flowData->setPayloadStorage(std::make_unique<UnavailablePayloadStorage>(
+                descriptor.storageType, grainCount, static_cast<std::size_t>(descriptor.grainPayloadSize), MXL_ERR_UNSUPPORTED_OPERATION, e.what()));
             return flowData;
         }
 

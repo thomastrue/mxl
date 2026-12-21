@@ -11,6 +11,8 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <fcntl.h>
+#include <unistd.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <catch2/catch_test_macros.hpp>
@@ -353,6 +355,25 @@ namespace
     {
         return tryCreateWriterFromDef(domain, mxl::tests::readFile(flowDefFile), options);
     }
+
+    /**
+     * Change the grainSize in the header of a grain, as another process that can write to the flow could.
+     * \param[in] domain The MXL domain.
+     * \param[in] flowId The flow.
+     * \param[in] slot The slot of the grain.
+     * \param[in] grainSize The value to write.
+     */
+    void setGrainSize(std::filesystem::path const& domain, char const* flowId, std::uint32_t slot, std::uint32_t grainSize)
+    {
+        // The grain info is at the start of the grain file.
+        auto const fd = ::open(mxl::lib::makeGrainDataFilePath(domain, flowId, slot).c_str(), O_RDWR | O_CLOEXEC);
+        REQUIRE(fd >= 0);
+        auto* const mapping = ::mmap(nullptr, sizeof(mxlGrainInfo), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        ::close(fd);
+        REQUIRE(mapping != MAP_FAILED);
+        static_cast<mxlGrainInfo*>(mapping)->grainSize = grainSize;
+        ::munmap(mapping, sizeof(mxlGrainInfo));
+    }
 }
 
 TEST_CASE_PERSISTENT_FIXTURE(mxl::tests::mxlDomainFixture, "Grain storage : A flow can use a payload backend", "[mxl flows][grain storage]")
@@ -401,6 +422,31 @@ TEST_CASE_PERSISTENT_FIXTURE(mxl::tests::mxlDomainFixture, "Grain storage : A fl
     REQUIRE(readerBytes != writerBytes);
     REQUIRE(readerBytes[0] == 0x42);
     REQUIRE(readerBytes[grainInfo.grainSize - 1U] == 0x24);
+
+    // The capacity of a slot is the grain payload size the backend holds, not what the grain header says, since any
+    // process that can write to the flow can change the header. A writer cannot commit a larger grain.
+    auto const grainSize = grainInfo.grainSize;
+    REQUIRE(mxlFlowWriterOpenGrainSlot(flows.writer(), index + 1U, &grainInfo, &writerSlot) == MXL_STATUS_OK);
+    grainInfo.validSlices = grainInfo.totalSlices;
+    grainInfo.grainSize = grainSize + 1U;
+    REQUIRE(mxlFlowWriterCommitGrain(flows.writer(), &grainInfo) == MXL_ERR_INVALID_ARG);
+    grainInfo.grainSize = grainSize;
+    REQUIRE(mxlFlowWriterCommitGrain(flows.writer(), &grainInfo) == MXL_STATUS_OK);
+
+    // A reader refuses a grain whose header claims more, and a reader that opens the flow then still gets the grain
+    // payload size recorded when the flow was created.
+    setGrainSize(domain, V210_FLOW_ID, writerSlot, grainSize + 1U);
+    REQUIRE(mxlFlowReaderGetGrainSlot(flows.reader(), index + 1U, MXL_GRAIN_VALID_SLICES_ALL, 0U, &grainInfo, &readerSlot) == MXL_ERR_INVALID_STATE);
+    auto const instance = mxlCreateInstance(domain.string().c_str(), "");
+    REQUIRE(instance != nullptr);
+    mxlFlowReader reader = nullptr;
+    REQUIRE(mxlCreateFlowReader(instance, V210_FLOW_ID, "", &reader) == MXL_STATUS_OK);
+    REQUIRE(mxlFlowReaderMapSlots(reader, layout.slotCount, readerSlots.data()) == MXL_STATUS_OK);
+    REQUIRE(mxlFlowReaderGetGrainSlot(reader, index + 1U, MXL_GRAIN_VALID_SLICES_ALL, 0U, &grainInfo, &readerSlot) == MXL_ERR_INVALID_STATE);
+    setGrainSize(domain, V210_FLOW_ID, writerSlot, grainSize);
+    REQUIRE(mxlFlowReaderGetGrainSlot(reader, index + 1U, MXL_GRAIN_VALID_SLICES_ALL, 0U, &grainInfo, &readerSlot) == MXL_STATUS_OK);
+    REQUIRE(mxlReleaseFlowReader(instance, reader) == MXL_STATUS_OK);
+    mxlDestroyInstance(instance);
 }
 
 TEST_CASE_PERSISTENT_FIXTURE(mxl::tests::mxlDomainFixture, "Grain storage : A data flow can use a payload backend", "[mxl flows][grain storage]")
@@ -516,6 +562,15 @@ TEST_CASE_PERSISTENT_FIXTURE(mxl::tests::mxlDomainFixture, "Grain storage : A re
 {
     auto const flows = FlowPair{domain, "data/v210_flow.json", V210_FLOW_ID, TEST_BACKEND_OPTIONS};
 
+    // A grain is committed before the reader opens the flow.
+    auto const rate = flows.configInfo().common.grainRate;
+    auto const index = mxlGetCurrentIndex(&rate);
+    auto grainInfo = mxlGrainInfo{};
+    auto slot = std::uint32_t{0};
+    REQUIRE(mxlFlowWriterOpenGrainSlot(flows.writer(), index, &grainInfo, &slot) == MXL_STATUS_OK);
+    grainInfo.validSlices = grainInfo.totalSlices;
+    REQUIRE(mxlFlowWriterCommitGrain(flows.writer(), &grainInfo) == MXL_STATUS_OK);
+
     // Make the flow name a backend that is not installed, as on a machine without the right device runtime.
     auto const descriptorPath = mxl::lib::makeFlowDirectoryName(domain, V210_FLOW_ID) / "payload.json";
     auto descriptor = mxl::tests::readFile(descriptorPath);
@@ -532,10 +587,17 @@ TEST_CASE_PERSISTENT_FIXTURE(mxl::tests::mxlDomainFixture, "Grain storage : A re
     mxlFlowReader reader = nullptr;
     REQUIRE(mxlCreateFlowReader(instance, V210_FLOW_ID, "", &reader) == MXL_STATUS_OK);
 
-    // Metadata is available.
+    // Metadata is available, the grain headers included, and a header that claims more than a slot holds is refused.
     auto info = mxlFlowInfo{};
     REQUIRE(mxlFlowReaderGetInfo(reader, &info) == MXL_STATUS_OK);
     REQUIRE(info.version == 2U);
+    auto readerSlot = std::uint32_t{0};
+    REQUIRE(mxlFlowReaderGetGrainSlot(reader, index, MXL_GRAIN_VALID_SLICES_ALL, 0U, &grainInfo, &readerSlot) == MXL_STATUS_OK);
+    REQUIRE(readerSlot == slot);
+    auto const grainSize = grainInfo.grainSize;
+    setGrainSize(domain, V210_FLOW_ID, slot, grainSize + 1U);
+    REQUIRE(mxlFlowReaderGetGrainSlot(reader, index, MXL_GRAIN_VALID_SLICES_ALL, 0U, &grainInfo, &readerSlot) == MXL_ERR_INVALID_STATE);
+    setGrainSize(domain, V210_FLOW_ID, slot, grainSize);
 
     // The payload is not, and the error says why.
     auto layout = mxlGrainStorageLayout{};
@@ -567,9 +629,9 @@ TEST_CASE_PERSISTENT_FIXTURE(mxl::tests::mxlDomainFixture, "Grain storage : Payl
     mxlFlowReader reader = nullptr;
 
     // libmxl refuses a payload.json it cannot read.
-    setVersion(flowDir / "payload.json", "2");
-    REQUIRE(mxlCreateFlowReader(instance, V210_FLOW_ID, "", &reader) == MXL_ERR_UNSUPPORTED_OPERATION);
     setVersion(flowDir / "payload.json", "1");
+    REQUIRE(mxlCreateFlowReader(instance, V210_FLOW_ID, "", &reader) == MXL_ERR_UNSUPPORTED_OPERATION);
+    setVersion(flowDir / "payload.json", "2");
 
     // The descriptor records the storage type by name, and libmxl refuses a name that is not valid.
     auto const descriptor = mxl::tests::readFile(flowDir / "payload.json");
@@ -580,6 +642,22 @@ TEST_CASE_PERSISTENT_FIXTURE(mxl::tests::mxlDomainFixture, "Grain storage : Payl
         out << std::regex_replace(descriptor, storageType, R"("storageType": "Not A Name")");
     }
     REQUIRE(mxlCreateFlowReader(instance, V210_FLOW_ID, "", &reader) == MXL_ERR_INVALID_STATE);
+    {
+        auto out = std::ofstream{flowDir / "payload.json", std::ios::out | std::ios::trunc};
+        out << descriptor;
+    }
+
+    // The descriptor records the grain payload size, which must be a whole number of bytes.
+    auto const grainPayloadSize = std::regex{R"("grainPayloadSize"\s*:\s*[0-9.]+)"};
+    REQUIRE(std::regex_search(descriptor, grainPayloadSize));
+    for (auto const* const invalid : {R"("grainPayloadSize": -1)", R"("grainPayloadSize": 1.5)", R"("grainPayloadSize": "1")"})
+    {
+        {
+            auto out = std::ofstream{flowDir / "payload.json", std::ios::out | std::ios::trunc};
+            out << std::regex_replace(descriptor, grainPayloadSize, invalid);
+        }
+        REQUIRE(mxlCreateFlowReader(instance, V210_FLOW_ID, "", &reader) == MXL_ERR_INVALID_STATE);
+    }
     {
         auto out = std::ofstream{flowDir / "payload.json", std::ios::out | std::ios::trunc};
         out << descriptor;

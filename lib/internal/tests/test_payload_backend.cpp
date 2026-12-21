@@ -97,6 +97,13 @@ namespace
             throw std::logic_error{"Not implemented."};
         }
 
+        /** Holds no memory. */
+        [[nodiscard]]
+        std::size_t slotCapacity(std::size_t) const noexcept override
+        {
+            return 0U;
+        }
+
         /** Not used by these tests. */
         void mapSlots() const override
         {}
