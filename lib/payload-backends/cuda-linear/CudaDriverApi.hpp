@@ -18,6 +18,7 @@ namespace mxl::payload::cuda_linear
 {
     using CUdevice = int;
     using CUcontext = struct CUctx_st*;
+    using CUstream = struct CUstream_st*;
     using CUdeviceptr = unsigned long long;
     using CUmemGenericAllocationHandle = unsigned long long;
 
@@ -29,6 +30,11 @@ namespace mxl::payload::cuda_linear
         CUDA_ERROR_INVALID_DEVICE = 101,
         CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED = 704,
         CUDA_ERROR_NOT_SUPPORTED = 801,
+    };
+
+    enum CUstream_flags : unsigned int
+    {
+        CU_STREAM_NON_BLOCKING = 0x1,
     };
 
     enum CUdevice_attribute : int
@@ -113,5 +119,8 @@ namespace mxl::payload::cuda_linear
     using CuMemUnmapFn = CUresult (*)(CUdeviceptr, std::size_t);
     using CuMemAddressFreeFn = CUresult (*)(CUdeviceptr, std::size_t);
     using CuMemReleaseFn = CUresult (*)(CUmemGenericAllocationHandle);
-    using CuMemsetD8Fn = CUresult (*)(CUdeviceptr, unsigned char, std::size_t);
+    using CuStreamCreateFn = CUresult (*)(CUstream*, unsigned int);
+    using CuMemsetD8AsyncFn = CUresult (*)(CUdeviceptr, unsigned char, std::size_t, CUstream);
+    using CuStreamSynchronizeFn = CUresult (*)(CUstream);
+    using CuStreamDestroyFn = CUresult (*)(CUstream);
 }

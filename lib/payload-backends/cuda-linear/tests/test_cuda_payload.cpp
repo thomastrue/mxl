@@ -388,6 +388,26 @@ TEST_CASE("CUDA payload : A refused second writer leaves the first writer's payl
     mxlDestroyInstance(readerInstance);
 }
 
+TEST_CASE("CUDA payload : A writer released right after its creation leaves the device usable", "[cuda payload]")
+{
+    if (mxl::tests::cuda::deviceCount() == 0)
+    {
+        SKIP("No CUDA device.");
+    }
+    auto const uuid = mxl::tests::cuda::deviceUuid(0);
+    auto const domain = Domain{};
+
+    // Nothing that the writer's creation queued on its memory may still run once the writer has released it. A fill
+    // left queued writes unmapped memory, which faults the device for every later call of the process.
+    for (auto i = 0; i < 50; ++i)
+    {
+        auto writer = CudaWriter{domain.path(), deviceOptions(uuid)};
+        writer.release();
+    }
+    REQUIRE(::cudaSetDevice(0) == cudaSuccess);
+    REQUIRE(::cudaDeviceSynchronize() == cudaSuccess);
+}
+
 TEST_CASE("CUDA payload : Reader on a peer GPU", "[cuda payload]")
 {
     if (mxl::tests::cuda::deviceCount() < 2)

@@ -250,24 +250,40 @@ namespace
         }
 
         /**
-         * Fill a device allocation with zeros.
+         * Fill a device allocation with zeros, and wait until the fill is done.
+         *
+         * The memset functions are asynchronous with respect to the host for device memory (CUDA Driver API, "API
+         * synchronization behavior"), so the fill may still be queued when they return. If the memory is unmapped
+         * before it runs, for example because the writer is released right after its creation, the fill writes
+         * unmapped memory: the device faults with CUDA_ERROR_ILLEGAL_ADDRESS, and every later call on the context
+         * fails. Waiting here leaves nothing of this backend queued on the allocation.
+         *
+         * The fill runs on a stream of its own that does not synchronize with the legacy default stream, so that it
+         * neither waits for the application's work on the device nor makes that work wait.
          * \param[in] ordinal The device whose context mapped the address.
          * \param[in] base The device address.
          * \param[in] bytes The number of bytes to zero.
          * \return MXL_STATUS_OK, or an error code.
          */
-        mxlStatus memsetZero(int ordinal, CUdeviceptr base, std::size_t bytes) noexcept
+        mxlStatus clearAndWait(int ordinal, CUdeviceptr base, std::size_t bytes) noexcept
         {
             auto prop = CUmemAllocationProp{};
             if (auto const status = prepare(ordinal, prop); status != MXL_STATUS_OK)
             {
                 return status;
             }
-            if (auto const result = _memsetD8(base, 0, bytes); result != CUDA_SUCCESS)
+            auto stream = CUstream{};
+            if (auto const result = _streamCreate(&stream, CU_STREAM_NON_BLOCKING); result != CUDA_SUCCESS)
             {
                 return fromDriver(result);
             }
-            return MXL_STATUS_OK;
+            auto result = _memsetD8Async(base, 0, bytes, stream);
+            if (result == CUDA_SUCCESS)
+            {
+                result = _streamSynchronize(stream);
+            }
+            (void)_streamDestroy(stream);
+            return fromDriver(result);
         }
 
         /**
@@ -396,7 +412,8 @@ namespace
                      bind("cuMemGetAllocationGranularity", _granularity) && bind("cuMemCreate", _create) && bind("cuMemAddressReserve", _reserve) &&
                      bind("cuMemMap", _map) && bind("cuMemSetAccess", _setAccess) && bind("cuMemExportToShareableHandle", _export) &&
                      bind("cuMemImportFromShareableHandle", _import) && bind("cuMemUnmap", _unmap) && bind("cuMemAddressFree", _addressFree) &&
-                     bind("cuMemRelease", _release) && bind("cuMemsetD8_v2", _memsetD8) && (_init(0) == CUDA_SUCCESS);
+                     bind("cuMemRelease", _release) && bind("cuStreamCreate", _streamCreate) && bind("cuMemsetD8Async", _memsetD8Async) &&
+                     bind("cuStreamSynchronize", _streamSynchronize) && bind("cuStreamDestroy_v2", _streamDestroy) && (_init(0) == CUDA_SUCCESS);
             return _ready;
         }
 
@@ -521,7 +538,10 @@ namespace
         CuMemUnmapFn _unmap{nullptr};
         CuMemAddressFreeFn _addressFree{nullptr};
         CuMemReleaseFn _release{nullptr};
-        CuMemsetD8Fn _memsetD8{nullptr};
+        CuStreamCreateFn _streamCreate{nullptr};
+        CuMemsetD8AsyncFn _memsetD8Async{nullptr};
+        CuStreamSynchronizeFn _streamSynchronize{nullptr};
+        CuStreamDestroyFn _streamDestroy{nullptr};
     };
 
     /**
@@ -977,8 +997,9 @@ namespace
             return MXL_ERR_UNKNOWN;
         }
 
-        // Start from a defined state, so that readers of grains that were never written see zeros.
-        if (auto const status = CudaDriver::instance().memsetZero(ordinal, mapped.base, mapped.bytes); status != MXL_STATUS_OK)
+        // Start from a defined state, so that readers of grains that were never written see zeros. The fill is done
+        // before anything can release the allocation: the error paths below, or the writer released at once.
+        if (auto const status = CudaDriver::instance().clearAndWait(ordinal, mapped.base, mapped.bytes); status != MXL_STATUS_OK)
         {
             return status;
         }
