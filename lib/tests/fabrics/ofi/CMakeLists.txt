@@ -42,6 +42,14 @@ target_link_libraries(mxl-fabrics-ofi-tests
             stduuid
     )
 
+# test_Region.cpp makes a flow whose payload the test-file backend holds, with a loader that searches the directory
+# where the build puts the test backends.
+target_compile_definitions(mxl-fabrics-ofi-tests
+        PRIVATE
+            MXL_TEST_PAYLOAD_BACKEND_DIR="$<TARGET_FILE_DIR:mxl-test-payload-test-file>"
+    )
+add_dependencies(mxl-fabrics-ofi-tests mxl-test-payload-test-file)
+
 target_include_directories(mxl-fabrics-ofi-tests
         PRIVATE
             "${CMAKE_CURRENT_SOURCE_DIR}/../../../fabrics/ofi/src/internal"
