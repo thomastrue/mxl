@@ -7,6 +7,7 @@
 #include <cstring>
 #include <algorithm>
 #include <limits>
+#include <string_view>
 #include <utility>
 #include <dlfcn.h>
 #include <unistd.h>
@@ -117,6 +118,13 @@ namespace mxl::lib
             if ((api.storageType == nullptr) || !isValidStorageTypeName(api.storageType))
             {
                 return fmt::format("reports the invalid storage type '{}'", (api.storageType != nullptr) ? api.storageType : "<null>");
+            }
+            if ((std::string_view{api.storageType} == MXL_PAYLOAD_STORAGE_HOST_POINTER) &&
+                ((api.capabilities & MXL_PAYLOAD_BACKEND_CAP_SHARE_DESCRIPTORS) != 0U))
+            {
+                return fmt::format("reports the storage type '{}', which the pointer API reads at every grain, and shares descriptors, which "
+                                   "a reader would wait for there",
+                    api.storageType);
             }
             if ((api.prepare == nullptr) || (api.open == nullptr) || (api.destroy == nullptr) || (api.slotStorage == nullptr) ||
                 (api.describeLayout == nullptr) || (api.mapSlots == nullptr))
@@ -505,6 +513,11 @@ namespace mxl::lib
         return result;
     }
 
+    std::uint8_t* PluginPayloadStorage::hostPayload(std::size_t slot) const
+    {
+        return static_cast<std::uint8_t*>(slotStorage(slot).host.pointer);
+    }
+
     void PluginPayloadStorage::describeLayout(mxlGrainStorageLayout& layout) const
     {
         if (auto const status = _api->describeLayout(_instance, &layout); status != MXL_STATUS_OK)
@@ -540,6 +553,11 @@ namespace mxl::lib
     }
 
     mxlGrainStorage UnavailablePayloadStorage::slotStorage(std::size_t) const
+    {
+        throw PayloadStorageError{_status, _reason};
+    }
+
+    std::uint8_t* UnavailablePayloadStorage::hostPayload(std::size_t) const
     {
         throw PayloadStorageError{_status, _reason};
     }

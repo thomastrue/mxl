@@ -100,7 +100,9 @@ namespace mxl::payload::cuda_linear
     using CuDeviceGetUuidFn = CUresult (*)(CUuuid*, CUdevice);
     using CuDeviceGetAttributeFn = CUresult (*)(int*, CUdevice_attribute, CUdevice);
     using CuDevicePrimaryCtxRetainFn = CUresult (*)(CUcontext*, CUdevice);
-    using CuCtxSetCurrentFn = CUresult (*)(CUcontext);
+    using CuDevicePrimaryCtxReleaseFn = CUresult (*)(CUdevice);
+    using CuCtxPushCurrentFn = CUresult (*)(CUcontext);
+    using CuCtxPopCurrentFn = CUresult (*)(CUcontext*);
     using CuDeviceCanAccessPeerFn = CUresult (*)(int*, CUdevice, CUdevice);
     using CuCtxEnablePeerAccessFn = CUresult (*)(CUcontext, unsigned int);
     using CuMemGetAllocationGranularityFn = CUresult (*)(std::size_t*, CUmemAllocationProp const*, CUmemAllocationGranularity_flags);

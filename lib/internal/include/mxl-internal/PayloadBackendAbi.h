@@ -160,6 +160,11 @@ extern "C"
          * mxlGrainStorageLayout.storageType. Several backends can hold the same storage type. libmxl rejects a
          * backend whose storage type is not a valid name. It does not interpret the reserved bytes of
          * mxlGrainStorageLayout and mxlGrainStorage, which the storage type defines: it copies them.
+         *
+         * A backend may hold MXL_PAYLOAD_STORAGE_HOST_POINTER, host memory that the pointer API reads and writes at
+         * every grain, only if its slots are usable without the writer: libmxl rejects a backend that has that
+         * storage type and MXL_PAYLOAD_BACKEND_CAP_SHARE_DESCRIPTORS, since a reader would then wait for the writer's
+         * descriptors in its first grain read.
          */
         char const* storageType;
 

@@ -52,6 +52,14 @@ namespace mxl::lib
         PayloadStorage const& payloadStorage() const;
 
         /**
+         * Whether the payload is in host memory, as the pointer API needs: the storage type of the payload storage is
+         * MXL_PAYLOAD_STORAGE_HOST_POINTER. Recorded when the storage is set, since the pointer API asks at every grain.
+         * \return true if the payload storage holds host pointers.
+         */
+        [[nodiscard]]
+        bool hasHostPayload() const noexcept;
+
+        /**
          * Compute the storage layout of the grain payloads.
          * \return The storage layout.
          * \throws std::logic_error if no storage was set.
@@ -76,6 +84,8 @@ namespace mxl::lib
          * a storage may refer to the grain segments.
          */
         std::unique_ptr<PayloadStorage> _payloadStorage;
+        /** Whether _payloadStorage is of the storage type MXL_PAYLOAD_STORAGE_HOST_POINTER. */
+        bool _hostPayload;
     };
 
     /**************************************************************************/
@@ -86,6 +96,7 @@ namespace mxl::lib
         : FlowData{std::move(flowSegement)}
         , _grains{}
         , _payloadStorage{}
+        , _hostPayload{false}
     {
         _grains.reserve(flowInfo()->config.discrete.grainCount);
     }
@@ -94,6 +105,7 @@ namespace mxl::lib
         : FlowData{flowFilePath, mode, lockMode}
         , _grains{}
         , _payloadStorage{}
+        , _hostPayload{false}
     {
         _grains.reserve(flowInfo()->config.discrete.grainCount);
     }
@@ -167,6 +179,12 @@ namespace mxl::lib
     inline void DiscreteFlowData::setPayloadStorage(std::unique_ptr<PayloadStorage>&& storage) noexcept
     {
         _payloadStorage = std::move(storage);
+        _hostPayload = _payloadStorage && (_payloadStorage->type() == MXL_PAYLOAD_STORAGE_HOST_POINTER);
+    }
+
+    inline bool DiscreteFlowData::hasHostPayload() const noexcept
+    {
+        return _hostPayload;
     }
 
     inline PayloadStorage const& DiscreteFlowData::payloadStorage() const

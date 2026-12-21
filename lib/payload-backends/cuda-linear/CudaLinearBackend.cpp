@@ -228,23 +228,30 @@ namespace
                     return MXL_ERR_UNSUPPORTED_OPERATION;
                 }
             }
-            auto localCtx = CUcontext{};
-            if ((_retain(&localCtx, localDevice) != CUDA_SUCCESS) || (_setCurrent(localCtx) != CUDA_SUCCESS))
+            if (localOrdinal == ownerOrdinal)
+            {
+                return MXL_STATUS_OK;
+            }
+            auto const current = CurrentContext{*this, localDevice};
+            if (!current)
             {
                 return MXL_ERR_UNKNOWN;
             }
-            if (localOrdinal != ownerOrdinal)
+            auto ownerCtx = CUcontext{};
+            if (_retain(&ownerCtx, ownerDevice) != CUDA_SUCCESS)
             {
-                auto ownerCtx = CUcontext{};
-                if (_retain(&ownerCtx, ownerDevice) != CUDA_SUCCESS)
-                {
-                    return MXL_ERR_UNKNOWN;
-                }
-                auto const peer = _enablePeerAccess(ownerCtx, 0);
-                if ((peer != CUDA_SUCCESS) && (peer != CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED))
-                {
-                    return fromDriver(peer);
-                }
+                return MXL_ERR_UNKNOWN;
+            }
+            // Peer access is a property of the two contexts, so the reference to the owner's context is kept for the
+            // life of the process once peer access is enabled: one reference per pair of devices.
+            auto const peer = _enablePeerAccess(ownerCtx, 0);
+            if (peer != CUDA_SUCCESS)
+            {
+                (void)_primaryRelease(ownerDevice);
+            }
+            if ((peer != CUDA_SUCCESS) && (peer != CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED))
+            {
+                return fromDriver(peer);
             }
             return MXL_STATUS_OK;
         }
@@ -258,10 +265,16 @@ namespace
          */
         mxlStatus memsetZero(int ordinal, CUdeviceptr base, std::size_t bytes) noexcept
         {
+            auto device = CUdevice{};
             auto prop = CUmemAllocationProp{};
-            if (auto const status = prepare(ordinal, prop); status != MXL_STATUS_OK)
+            if (auto const status = prepare(ordinal, device, prop); status != MXL_STATUS_OK)
             {
                 return status;
+            }
+            auto const current = CurrentContext{*this, device};
+            if (!current)
+            {
+                return MXL_ERR_UNKNOWN;
             }
             if (auto const result = _memsetD8(base, 0, bytes); result != CUDA_SUCCESS)
             {
@@ -275,14 +288,21 @@ namespace
          * \param[in] ordinal The device that holds the memory.
          * \param[in] bytes The number of bytes the slots need. Rounded up to the device granularity.
          * \param[out] out_mapped Receives the mapped address, the rounded size and the descriptor.
-         * \return MXL_STATUS_OK, or an error code. On error nothing is returned.
+         * \return MXL_STATUS_OK, or an error code. On error nothing is returned. On success the mapping holds a reference
+         *      to the device's primary context, which unmap() releases.
          */
         mxlStatus create(int ordinal, std::size_t bytes, Mapped& out_mapped) noexcept
         {
+            auto device = CUdevice{};
             auto prop = CUmemAllocationProp{};
-            if (auto const status = prepare(ordinal, prop); status != MXL_STATUS_OK)
+            if (auto const status = prepare(ordinal, device, prop); status != MXL_STATUS_OK)
             {
                 return status;
+            }
+            auto const current = CurrentContext{*this, device};
+            if (!current)
+            {
+                return MXL_ERR_UNKNOWN;
             }
             auto granularity = std::size_t{0};
             if (auto const result = _granularity(&granularity, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM); result != CUDA_SUCCESS)
@@ -309,7 +329,7 @@ namespace
             }
             if (auto const result = _export(&mapped.fd, handle, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0); result != CUDA_SUCCESS)
             {
-                unmap(ordinal, mapped.base, mapped.bytes);
+                unmapAddress(mapped.base, mapped.bytes);
                 (void)_release(handle);
                 return fromDriver(result);
             }
@@ -319,6 +339,12 @@ namespace
                 (void)::fcntl(mapped.fd, F_SETFD, flags | FD_CLOEXEC);
             }
             (void)_release(handle);
+            if (auto held = CUcontext{}; _retain(&held, device) != CUDA_SUCCESS)
+            {
+                unmapAddress(mapped.base, mapped.bytes);
+                ::close(mapped.fd);
+                return MXL_ERR_UNKNOWN;
+            }
             out_mapped = mapped;
             return MXL_STATUS_OK;
         }
@@ -329,15 +355,23 @@ namespace
          * \param[in] bytes The allocation size recorded by the writer.
          * \param[in] fd The descriptor. This function closes it.
          * \param[out] out_base Receives the mapped address.
-         * \return MXL_STATUS_OK, or an error code.
+         * \return MXL_STATUS_OK, or an error code. On success the mapping holds a reference to the device's primary
+         *      context, which unmap() releases.
          */
         mxlStatus import(int ordinal, std::size_t bytes, int fd, CUdeviceptr& out_base) noexcept
         {
+            auto device = CUdevice{};
             auto prop = CUmemAllocationProp{};
-            if (auto const status = prepare(ordinal, prop); status != MXL_STATUS_OK)
+            if (auto const status = prepare(ordinal, device, prop); status != MXL_STATUS_OK)
             {
                 ::close(fd);
                 return status;
+            }
+            auto const current = CurrentContext{*this, device};
+            if (!current)
+            {
+                ::close(fd);
+                return MXL_ERR_UNKNOWN;
             }
             auto handle = CUmemGenericAllocationHandle{};
             auto const imported = _import(
@@ -354,12 +388,18 @@ namespace
                 return status;
             }
             (void)_release(handle);
+            if (auto held = CUcontext{}; _retain(&held, device) != CUDA_SUCCESS)
+            {
+                unmapAddress(mapped.base, mapped.bytes);
+                return MXL_ERR_UNKNOWN;
+            }
             out_base = mapped.base;
             return MXL_STATUS_OK;
         }
 
         /**
-         * Unmap an address reserved by create() or import().
+         * Unmap an address reserved by create() or import(), and release the reference to the device's primary context
+         * that its mapping holds.
          * \param[in] ordinal The device whose context mapped the address.
          * \param[in] base The address.
          * \param[in] bytes The mapped size.
@@ -370,10 +410,16 @@ namespace
             {
                 return;
             }
-            auto prop = CUmemAllocationProp{};
-            (void)prepare(ordinal, prop);
-            (void)_unmap(base, bytes);
-            (void)_addressFree(base, bytes);
+            auto device = CUdevice{};
+            if (_deviceGet(&device, ordinal) != CUDA_SUCCESS)
+            {
+                return;
+            }
+            {
+                auto const current = CurrentContext{*this, device};
+                unmapAddress(base, bytes);
+            }
+            (void)_primaryRelease(device);
         }
 
     private:
@@ -389,24 +435,86 @@ namespace
             {
                 return false;
             }
-            _ready = bind("cuInit", _init) && bind("cuDeviceGetCount", _deviceGetCount) && bind("cuDeviceGet", _deviceGet) &&
-                     (bind("cuDeviceGetUuid_v2", _deviceGetUuid) || bind("cuDeviceGetUuid", _deviceGetUuid)) &&
-                     bind("cuDeviceGetAttribute", _attribute) && bind("cuDevicePrimaryCtxRetain", _retain) && bind("cuCtxSetCurrent", _setCurrent) &&
-                     bind("cuDeviceCanAccessPeer", _canAccessPeer) && bind("cuCtxEnablePeerAccess", _enablePeerAccess) &&
-                     bind("cuMemGetAllocationGranularity", _granularity) && bind("cuMemCreate", _create) && bind("cuMemAddressReserve", _reserve) &&
-                     bind("cuMemMap", _map) && bind("cuMemSetAccess", _setAccess) && bind("cuMemExportToShareableHandle", _export) &&
-                     bind("cuMemImportFromShareableHandle", _import) && bind("cuMemUnmap", _unmap) && bind("cuMemAddressFree", _addressFree) &&
-                     bind("cuMemRelease", _release) && bind("cuMemsetD8_v2", _memsetD8) && (_init(0) == CUDA_SUCCESS);
+            _ready =
+                bind("cuInit", _init) && bind("cuDeviceGetCount", _deviceGetCount) && bind("cuDeviceGet", _deviceGet) &&
+                (bind("cuDeviceGetUuid_v2", _deviceGetUuid) || bind("cuDeviceGetUuid", _deviceGetUuid)) && bind("cuDeviceGetAttribute", _attribute) &&
+                bind("cuDevicePrimaryCtxRetain", _retain) && bind("cuDevicePrimaryCtxRelease_v2", _primaryRelease) &&
+                bind("cuCtxPushCurrent_v2", _pushCurrent) && bind("cuCtxPopCurrent_v2", _popCurrent) &&
+                bind("cuDeviceCanAccessPeer", _canAccessPeer) && bind("cuCtxEnablePeerAccess", _enablePeerAccess) &&
+                bind("cuMemGetAllocationGranularity", _granularity) && bind("cuMemCreate", _create) && bind("cuMemAddressReserve", _reserve) &&
+                bind("cuMemMap", _map) && bind("cuMemSetAccess", _setAccess) && bind("cuMemExportToShareableHandle", _export) &&
+                bind("cuMemImportFromShareableHandle", _import) && bind("cuMemUnmap", _unmap) && bind("cuMemAddressFree", _addressFree) &&
+                bind("cuMemRelease", _release) && bind("cuMemsetD8_v2", _memsetD8) && (_init(0) == CUDA_SUCCESS);
             return _ready;
         }
 
         /**
-         * Make the device's primary context current, so the CUDA runtime and the driver API share it.
+         * Makes a device's primary context, which the CUDA runtime uses too, current for one operation of the backend, and
+         * restores the context that was current before, so that the backend leaves the application's current context, and
+         * so its current device, as they were. Holds a reference to the primary context meanwhile.
+         */
+        class CurrentContext
+        {
+        public:
+            /**
+             * \param[in] driver The loaded driver.
+             * \param[in] device The device whose primary context becomes current.
+             */
+            CurrentContext(CudaDriver& driver, CUdevice device) noexcept
+                : _driver{driver}
+                , _device{device}
+                , _retained{driver._retain(&_context, device) == CUDA_SUCCESS}
+                , _pushed{_retained && (driver._pushCurrent(_context) == CUDA_SUCCESS)}
+            {}
+
+            ~CurrentContext()
+            {
+                if (_pushed)
+                {
+                    auto popped = CUcontext{};
+                    (void)_driver._popCurrent(&popped);
+                }
+                if (_retained)
+                {
+                    (void)_driver._primaryRelease(_device);
+                }
+            }
+
+            CurrentContext(CurrentContext const&) = delete;
+            CurrentContext(CurrentContext&&) = delete;
+            CurrentContext& operator=(CurrentContext const&) = delete;
+            CurrentContext& operator=(CurrentContext&&) = delete;
+
+            /** \return Whether the context is current. */
+            [[nodiscard]]
+            explicit operator bool() const noexcept
+            {
+                return _pushed;
+            }
+
+        private:
+            CudaDriver& _driver;
+            CUdevice _device;
+            CUcontext _context{};
+            bool _retained;
+            bool _pushed;
+        };
+
+        /** Unmap and free an address, with a context of its device current. */
+        void unmapAddress(CUdeviceptr base, std::size_t bytes) noexcept
+        {
+            (void)_unmap(base, bytes);
+            (void)_addressFree(base, bytes);
+        }
+
+        /**
+         * Check that a device can share memory as POSIX file descriptors, and describe an allocation on it.
          * \param[in] ordinal The device index in this process.
+         * \param[out] out_device Receives the device.
          * \param[out] out_prop Receives the allocation properties for that device.
          * \return MXL_STATUS_OK, or an error code.
          */
-        mxlStatus prepare(int ordinal, CUmemAllocationProp& out_prop) noexcept
+        mxlStatus prepare(int ordinal, CUdevice& out_device, CUmemAllocationProp& out_prop) noexcept
         {
             if (!load())
             {
@@ -427,11 +535,7 @@ namespace
             {
                 return MXL_ERR_UNSUPPORTED_OPERATION;
             }
-            auto context = CUcontext{};
-            if ((_retain(&context, device) != CUDA_SUCCESS) || (_setCurrent(context) != CUDA_SUCCESS))
-            {
-                return MXL_ERR_UNKNOWN;
-            }
+            out_device = device;
             out_prop = CUmemAllocationProp{};
             out_prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
             out_prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
@@ -508,7 +612,9 @@ namespace
         CuDeviceGetUuidFn _deviceGetUuid{nullptr};
         CuDeviceGetAttributeFn _attribute{nullptr};
         CuDevicePrimaryCtxRetainFn _retain{nullptr};
-        CuCtxSetCurrentFn _setCurrent{nullptr};
+        CuDevicePrimaryCtxReleaseFn _primaryRelease{nullptr};
+        CuCtxPushCurrentFn _pushCurrent{nullptr};
+        CuCtxPopCurrentFn _popCurrent{nullptr};
         CuDeviceCanAccessPeerFn _canAccessPeer{nullptr};
         CuCtxEnablePeerAccessFn _enablePeerAccess{nullptr};
         CuMemGetAllocationGranularityFn _granularity{nullptr};

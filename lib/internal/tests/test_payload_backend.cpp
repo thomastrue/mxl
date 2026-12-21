@@ -98,6 +98,13 @@ namespace
         }
 
         /** Not used by these tests. */
+        [[nodiscard]]
+        std::uint8_t* hostPayload(std::size_t) const override
+        {
+            throw std::logic_error{"Not implemented."};
+        }
+
+        /** Not used by these tests. */
         void mapSlots() const override
         {}
 
@@ -225,6 +232,7 @@ TEST_CASE("Payload backend loader: rejects invalid backends", "[payload backend]
     REQUIRE_THROWS_AS(loader.load("test-bad-name"), std::runtime_error);
     REQUIRE_THROWS_AS(loader.load("test-bad-storage-type"), std::runtime_error);
     REQUIRE_THROWS_AS(loader.load("test-bad-geometry"), std::runtime_error);
+    REQUIRE_THROWS_AS(loader.load("test-host-sharing"), std::runtime_error);
 
     // A loader without search directories fails with a clear error.
     auto emptyLoader = PayloadBackendLoader{std::vector<fs::path>{}};

@@ -114,6 +114,11 @@ namespace mxl::lib
         return result;
     }
 
+    std::uint8_t* HostPayloadStorage::hostPayload(std::size_t slot) const
+    {
+        return static_cast<std::uint8_t*>(_slotPayloads.at(slot));
+    }
+
     void HostPayloadStorage::describeLayout(mxlGrainStorageLayout& /*layout*/) const
     {
         // Host memory has no device, so the default layout is complete.
