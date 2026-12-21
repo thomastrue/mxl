@@ -35,6 +35,9 @@ Flows and Grains are _ring buffers_ stored in memory mapped files written in a _
 | \${mxlDomain}/\${flowId}.mxl-flow/access                | File 'touched' by readers (if permissions allow it) to notify flow access. Enables reliable 'lastReadTime' metadata update.   |
 | \${mxlDomain}/\${flowId}.mxl-flow/grains/               | Directory where individual grains are stored.                                                                                 |
 | \${mxlDomain}/\${flowId}.mxl-flow/grains/\${grainIndex} | Grain Header and optional payload (if payload is in host memory and not device memory ). Memory mapped by readers and writers |
+| \${mxlDomain}/\${flowId}.mxl-flow/payload.json          | Only in a flow whose payload is held by a backend: the payload descriptor, with its format version, the backend's name, the storage type, the size of a grain's payload and the number of slices in a grain. Written before the flow is published. |
+| \${mxlDomain}/\${flowId}.mxl-flow/payload.sock          | Only in a flow whose backend shares its storage as file descriptors: the Unix socket on which the writer serves them to readers, from the flow's creation until the writer is released. See [The descriptor channel](PayloadStorage.md#the-descriptor-channel). |
+| \${mxlDomain}/\${flowId}.mxl-flow/payload.\*            | Only in a flow whose payload is held by a backend: the files that backend needs to share its storage, for example the exported handle of its memory. Written before the flow is published, and read only by the backend. |
 
 ### Note
 
@@ -120,6 +123,21 @@ The following example demonstrates how a FlowWriter may write a grain as slices 
         REQUIRE(gInfo.validSlices == expectedValidSlices);
     }
 ```
+
+### Grain storage descriptors
+
+The grain headers of a discrete flow are always in host shared memory. The payload is held by a storage whose type is fixed when the flow is created. The type is reported by `mxlGrainStorageLayout.storageType`, as a name. The default, `MXL_PAYLOAD_STORAGE_HOST_POINTER` (`"host-pointer"`), keeps the payload of each grain after its header in host shared memory. A backend can hold a storage type the SDK does not define, named with a reversed domain name, together with the meaning of the reserved bytes of the layout and of the slot description, which libmxl passes through without interpreting them. Backends that share their storage as file descriptors, such as dma-bufs, memory files or exported GPU memory, hand them to readers through a Unix socket in the flow directory, `payload.sock`, which the writer serves. A reader receives them when it maps its slots, so the writer must still be there then: mapping the slots of a flow whose writer is gone returns `MXL_ERR_INVALID_STATE`. Writer and reader must run on the same machine, and see the same domain, for example a tmpfs mounted in both containers. [The descriptor channel](PayloadStorage.md#the-descriptor-channel) describes it.
+
+A slot is one entry of the ring buffer. The grain at index `i` is stored in slot `i % slotCount`. The storage of a flow is described in two parts, and neither changes for the lifetime of the flow:
+
+- `mxlFlowReaderGetStorageLayout()` and `mxlFlowWriterGetStorageLayout()` return the layout shared by all slots: the storage type, the slot count, and the offset, size and pitch of each plane. The pitch is the distance between the starts of two lines. Host storage adds no padding, so its pitch equals the slice size. A v210 grain has one plane. A v210a grain has two, the fill followed by the key.
+- `mxlFlowReaderMapSlots()` and `mxlFlowWriterMapSlots()` map the storage of every slot into the calling process and fill an array with the storage of each slot, indexed by slot. For host storage, an entry holds the host address of the first payload byte of the slot. Opening a reader maps nothing, so readers that only read metadata do not need the device that holds the payload.
+
+An application calls the map function once, before it reads or writes grains, and sets up any per slot resources from the array. Per grain, `mxlFlowReaderGetGrainSlot()` and `mxlFlowWriterOpenGrainSlot()` return the slot that holds the requested grain, which the application looks up in its array. Apart from that, they behave like `mxlFlowReaderGetGrainSlice()` and `mxlFlowWriterOpenGrain()`. A timeout of 0 makes `mxlFlowReaderGetGrainSlot()` return without waiting.
+
+Storage types other than host memory are implemented by backend libraries that ship with the SDK and that libmxl loads by name, from the directories in `MXL_PAYLOAD_PLUGIN_PATH` and from its own directory. A writer selects one with the `payload` object of its flow options. The interface between libmxl and these libraries is internal. [Pluggable payloads](PluggablePayloads.md) summarizes the interface and how an application uses it. [Grain Payload Storage](PayloadStorage.md) describes the design and the planned work.
+
+The pointer based functions (`mxlFlowReaderGetGrain*()` and `mxlFlowWriterOpenGrain()`) return a payload pointer only for host storage. For any other storage type they return `MXL_ERR_UNSUPPORTED_OPERATION`, so that an application never dereferences memory that is not host memory.
 
 ## Continuous Ringbuffer I/O
 
@@ -321,7 +339,7 @@ Documentation for the events ring buffers is available in [Event Flows](EventFlo
 
 ## Video
 
-Video grains can be of two different formats: video/v210 for video without transparency and video/v210a for fill and key signals (video with alpha transparency).
+Video grains can be of two different formats: video/v210 for video without transparency and video/v210a for fill and key signals (video with alpha transparency). These are the media types the SDK defines. A payload backend can define others, whose grain geometry it reports to the SDK, as [Grain Payload Storage](PayloadStorage.md#media-types-a-backend-defines) describes.
 
 ### video/v210
 
