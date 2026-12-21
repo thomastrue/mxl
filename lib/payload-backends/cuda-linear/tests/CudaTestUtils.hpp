@@ -3,12 +3,31 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 #include <cuda_runtime_api.h>
+#include <mxl/flow.h>
 
 namespace mxl::tests::cuda
 {
+    /** A mxlGrainStorageLayout with its size set, as mxlFlowReaderGetStorageLayout() and mxlFlowWriterGetStorageLayout() take it. */
+    inline mxlGrainStorageLayout sizedStorageLayout() noexcept
+    {
+        auto layout = mxlGrainStorageLayout{};
+        layout.size = sizeof(layout);
+        return layout;
+    }
+
+    /** An array of count mxlGrainStorage with their sizes set, as mxlFlowReaderMapSlots() and mxlFlowWriterMapSlots() take it. */
+    inline std::vector<mxlGrainStorage> sizedSlots(std::size_t count)
+    {
+        auto slot = mxlGrainStorage{};
+        slot.size = sizeof(slot);
+        return std::vector<mxlGrainStorage>(count, slot);
+    }
+
     /**
      * \param[in] ordinal A CUDA device index in this process.
      * \return The UUID of the device in the format nvidia-smi prints, or an empty string if the device does not exist.

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2025 Contributors to the Media eXchange Layer project.
 // SPDX-License-Identifier: Apache-2.0
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <algorithm>
@@ -10,6 +11,7 @@
 #include <regex>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -139,9 +141,9 @@ TEST_CASE_PERSISTENT_FIXTURE(mxl::tests::mxlDomainFixture, "Grain storage : Layo
     CAPTURE(flowCase.flowDefFile);
     auto const flows = FlowPair{domain, flowCase.flowDefFile, flowCase.flowId};
 
-    auto writerLayout = mxlGrainStorageLayout{};
+    auto writerLayout = mxl::tests::sizedStorageLayout();
     REQUIRE(mxlFlowWriterGetStorageLayout(flows.writer(), &writerLayout) == MXL_STATUS_OK);
-    auto readerLayout = mxlGrainStorageLayout{};
+    auto readerLayout = mxl::tests::sizedStorageLayout();
     REQUIRE(mxlFlowReaderGetStorageLayout(flows.reader(), &readerLayout) == MXL_STATUS_OK);
 
     // Both sides see the same layout.
@@ -182,12 +184,11 @@ TEST_CASE_PERSISTENT_FIXTURE(mxl::tests::mxlDomainFixture, "Grain storage : Mapp
     CAPTURE(flowCase.flowDefFile);
     auto const flows = FlowPair{domain, flowCase.flowDefFile, flowCase.flowId};
 
-    auto layout = mxlGrainStorageLayout{};
+    auto layout = mxl::tests::sizedStorageLayout();
     REQUIRE(mxlFlowWriterGetStorageLayout(flows.writer(), &layout) == MXL_STATUS_OK);
 
     // The writer maps all slots up front. Each entry describes the slot with the same index.
-    // Parentheses select the constructor that creates slotCount entries.
-    auto writerSlots = std::vector<mxlGrainStorage>(layout.slotCount);
+    auto writerSlots = mxl::tests::sizedSlots(layout.slotCount);
     REQUIRE(mxlFlowWriterMapSlots(flows.writer(), layout.slotCount, writerSlots.data()) == MXL_STATUS_OK);
     for (auto i = std::uint32_t{0}; i < layout.slotCount; ++i)
     {
@@ -223,9 +224,9 @@ TEST_CASE_PERSISTENT_FIXTURE(mxl::tests::mxlDomainFixture, "Grain storage : Mapp
     REQUIRE(mxlFlowWriterCommitGrain(flows.writer(), &grainInfo) == MXL_STATUS_OK);
 
     // The reader maps all slots before reading. Mapping again returns the same descriptions.
-    auto readerSlots = std::vector<mxlGrainStorage>(layout.slotCount);
+    auto readerSlots = mxl::tests::sizedSlots(layout.slotCount);
     REQUIRE(mxlFlowReaderMapSlots(flows.reader(), layout.slotCount, readerSlots.data()) == MXL_STATUS_OK);
-    auto readerSlotsAgain = std::vector<mxlGrainStorage>(layout.slotCount);
+    auto readerSlotsAgain = mxl::tests::sizedSlots(layout.slotCount);
     REQUIRE(mxlFlowReaderMapSlots(flows.reader(), layout.slotCount, readerSlotsAgain.data()) == MXL_STATUS_OK);
     for (auto i = std::uint32_t{0}; i < layout.slotCount; ++i)
     {
@@ -257,11 +258,11 @@ TEST_CASE_PERSISTENT_FIXTURE(mxl::tests::mxlDomainFixture, "Grain storage : Inva
 {
     auto const flows = FlowPair{domain, "data/v210_flow.json", "5fbec3b1-1b0f-417d-9059-8b94a47197ed"};
 
-    auto layout = mxlGrainStorageLayout{};
+    auto layout = mxl::tests::sizedStorageLayout();
     REQUIRE(mxlFlowReaderGetStorageLayout(flows.reader(), &layout) == MXL_STATUS_OK);
 
     // One entry more than the flow has slots, so that both too small and too large counts can be passed.
-    auto slots = std::vector<mxlGrainStorage>(layout.slotCount + 1U);
+    auto slots = mxl::tests::sizedSlots(layout.slotCount + 1U);
     auto grainInfo = mxlGrainInfo{};
     auto slot = std::uint32_t{0};
 
@@ -296,12 +297,162 @@ TEST_CASE_PERSISTENT_FIXTURE(mxl::tests::mxlDomainFixture, "Grain storage : Inva
         mxlFlowReaderGetGrainSlot(flows.reader(), futureIndex, MXL_GRAIN_VALID_SLICES_ALL, 0U, &grainInfo, &slot) == MXL_ERR_OUT_OF_RANGE_TOO_EARLY);
 }
 
+namespace
+{
+    /** Bytes of the structures that a caller of a later version of the header would know, past this library's. */
+    constexpr auto LATER_FIELDS_SIZE = std::size_t{64};
+    /** Bytes after the caller's structures, which the library must not write. */
+    constexpr auto GUARD_SIZE = std::size_t{64};
+    /** The value of the bytes of a caller's buffer before the library writes it. */
+    constexpr auto FILL = std::byte{0xA5};
+
+    /** Set the size of a mxlGrainStorageLayout or mxlGrainStorage at the start of bytes, of whatever version it is. */
+    void setSize(std::byte* structure, std::size_t size)
+    {
+        auto const value = static_cast<std::uint32_t>(size);
+        std::memcpy(structure + offsetof(mxlGrainStorage, size), &value, sizeof(value));
+    }
+
+    /** Whether count bytes from bytes all have the given value. */
+    bool allBytesAre(std::byte const* bytes, std::size_t count, std::byte value)
+    {
+        return std::all_of(bytes, bytes + count, [value](std::byte b) { return b == value; });
+    }
+
+    /** The layout and slots of a reader or writer, read with sizes this library knows. */
+    template<typename Handle>
+    std::pair<mxlGrainStorageLayout, std::vector<mxlGrainStorage>> knownSizes(Handle handle,
+        mxlStatus (*getStorageLayout)(Handle, mxlGrainStorageLayout*), mxlStatus (*mapSlots)(Handle, std::uint32_t, mxlGrainStorage*))
+    {
+        auto layout = mxl::tests::sizedStorageLayout();
+        REQUIRE(getStorageLayout(handle, &layout) == MXL_STATUS_OK);
+        REQUIRE(layout.version == 1U);
+        REQUIRE(layout.size == sizeof(mxlGrainStorageLayout));
+        auto slots = mxl::tests::sizedSlots(layout.slotCount);
+        REQUIRE(mapSlots(handle, layout.slotCount, slots.data()) == MXL_STATUS_OK);
+        return {layout, std::move(slots)};
+    }
+
+    /** Check that mxlFlow*GetStorageLayout() and mxlFlow*MapSlots() refuse the sizes they cannot fill. */
+    template<typename Handle>
+    void checkRefusedSizes(Handle handle, mxlGrainStorageLayout const& layout, mxlStatus (*getStorageLayout)(Handle, mxlGrainStorageLayout*),
+        mxlStatus (*mapSlots)(Handle, std::uint32_t, mxlGrainStorage*))
+    {
+        // A size smaller than version 1 of the structures is refused, a size of zero included.
+        for (auto const size : {std::size_t{0}, sizeof(mxlGrainStorageLayout) - 1U})
+        {
+            CAPTURE(size);
+            auto smaller = mxl::tests::sizedStorageLayout();
+            smaller.size = static_cast<std::uint32_t>(size);
+            REQUIRE(getStorageLayout(handle, &smaller) == MXL_ERR_INVALID_ARG);
+        }
+        for (auto const size : {std::size_t{0}, sizeof(mxlGrainStorage) - 8U})
+        {
+            CAPTURE(size);
+            auto smaller = mxl::tests::sizedSlots(layout.slotCount);
+            for (auto& slot : smaller)
+            {
+                slot.size = static_cast<std::uint32_t>(size);
+            }
+            REQUIRE(mapSlots(handle, layout.slotCount, smaller.data()) == MXL_ERR_INVALID_ARG);
+        }
+
+        // The entries of the array must all have the same size, a multiple of the structure's alignment.
+        auto mixed = mxl::tests::sizedSlots(layout.slotCount);
+        mixed.back().size += 8U;
+        REQUIRE(mapSlots(handle, layout.slotCount, mixed.data()) == MXL_ERR_INVALID_ARG);
+        auto unaligned = mxl::tests::sizedSlots(layout.slotCount + 1U);
+        unaligned.front().size += 4U;
+        REQUIRE(mapSlots(handle, layout.slotCount, unaligned.data()) == MXL_ERR_INVALID_ARG);
+    }
+
+    /** Check that mxlFlow*GetStorageLayout() fills a layout larger than this library's. */
+    template<typename Handle>
+    void checkLargerLayout(Handle handle, mxlGrainStorageLayout const& layout, mxlStatus (*getStorageLayout)(Handle, mxlGrainStorageLayout*))
+    {
+        // A caller that knows a later, larger version of the layout gets this library's fields, with the version it
+        // fills and the caller's size, then zeros up to the caller's size. Nothing after it is written.
+        auto const largerLayoutSize = sizeof(mxlGrainStorageLayout) + LATER_FIELDS_SIZE;
+        auto layoutBuffer = std::vector<std::byte>(largerLayoutSize + GUARD_SIZE, FILL);
+        setSize(layoutBuffer.data(), largerLayoutSize);
+        auto* const largerLayoutCaller = reinterpret_cast<mxlGrainStorageLayout*>(layoutBuffer.data());
+        REQUIRE(getStorageLayout(handle, largerLayoutCaller) == MXL_STATUS_OK);
+        auto largerLayout = mxlGrainStorageLayout{};
+        std::memcpy(&largerLayout, layoutBuffer.data(), sizeof(largerLayout));
+        REQUIRE(largerLayout.version == 1U);
+        REQUIRE(largerLayout.size == largerLayoutSize);
+        REQUIRE(std::string{largerLayout.storageType} == layout.storageType);
+        REQUIRE(largerLayout.slotCount == layout.slotCount);
+        REQUIRE(largerLayout.planeCount == layout.planeCount);
+        REQUIRE(largerLayout.planes[0].size == layout.planes[0].size);
+        REQUIRE(allBytesAre(layoutBuffer.data() + sizeof(mxlGrainStorageLayout), LATER_FIELDS_SIZE, std::byte{0}));
+        REQUIRE(allBytesAre(layoutBuffer.data() + largerLayoutSize, GUARD_SIZE, FILL));
+    }
+
+    /** Check that mxlFlow*MapSlots() fills an array of slot descriptions larger than this library's. */
+    template<typename Handle>
+    void checkLargerSlots(Handle handle, mxlGrainStorageLayout const& layout, std::vector<mxlGrainStorage> const& slots,
+        mxlStatus (*mapSlots)(Handle, std::uint32_t, mxlGrainStorage*))
+    {
+        // A caller that knows a later, larger version of the slot description gets each entry as for the layout,
+        // the library stepping through the array by the caller's size. Nothing after the last entry is written.
+        auto const largerSlotSize = sizeof(mxlGrainStorage) + LATER_FIELDS_SIZE;
+        auto slotBuffer = std::vector<std::byte>((layout.slotCount * largerSlotSize) + GUARD_SIZE, FILL);
+        for (auto i = std::size_t{0}; i < layout.slotCount; ++i)
+        {
+            setSize(slotBuffer.data() + (i * largerSlotSize), largerSlotSize);
+        }
+        auto* const largerSlotsCaller = reinterpret_cast<mxlGrainStorage*>(slotBuffer.data());
+        REQUIRE(mapSlots(handle, layout.slotCount, largerSlotsCaller) == MXL_STATUS_OK);
+        for (auto i = std::size_t{0}; i < layout.slotCount; ++i)
+        {
+            CAPTURE(i);
+            auto const* const entry = slotBuffer.data() + (i * largerSlotSize);
+            auto largerSlot = mxlGrainStorage{};
+            std::memcpy(&largerSlot, entry, sizeof(largerSlot));
+            REQUIRE(largerSlot.version == 1U);
+            REQUIRE(largerSlot.size == largerSlotSize);
+            REQUIRE(largerSlot.slot == i);
+            REQUIRE(largerSlot.host.pointer == slots[i].host.pointer);
+            REQUIRE(allBytesAre(entry + sizeof(mxlGrainStorage), LATER_FIELDS_SIZE, std::byte{0}));
+        }
+        REQUIRE(allBytesAre(slotBuffer.data() + (layout.slotCount * largerSlotSize), GUARD_SIZE, FILL));
+    }
+
+    /**
+     * Check the size rules of mxlFlowReaderGetStorageLayout() or mxlFlowWriterGetStorageLayout(), and of
+     * mxlFlowReaderMapSlots() or mxlFlowWriterMapSlots(), for one reader or writer.
+     */
+    template<typename Handle>
+    void checkCallerSizes(Handle handle, mxlStatus (*getStorageLayout)(Handle, mxlGrainStorageLayout*),
+        mxlStatus (*mapSlots)(Handle, std::uint32_t, mxlGrainStorage*))
+    {
+        auto const [layout, slots] = knownSizes(handle, getStorageLayout, mapSlots);
+        checkRefusedSizes(handle, layout, getStorageLayout, mapSlots);
+        checkLargerLayout(handle, layout, getStorageLayout);
+        checkLargerSlots(handle, layout, slots, mapSlots);
+    }
+}
+
+TEST_CASE_PERSISTENT_FIXTURE(mxl::tests::mxlDomainFixture, "Grain storage : The caller sets the size of the structures", "[mxl flows][grain storage]")
+{
+    auto const flows = FlowPair{domain, "data/v210_flow.json", "5fbec3b1-1b0f-417d-9059-8b94a47197ed"};
+    SECTION("Writer")
+    {
+        checkCallerSizes(flows.writer(), &mxlFlowWriterGetStorageLayout, &mxlFlowWriterMapSlots);
+    }
+    SECTION("Reader")
+    {
+        checkCallerSizes(flows.reader(), &mxlFlowReaderGetStorageLayout, &mxlFlowReaderMapSlots);
+    }
+}
+
 TEST_CASE_PERSISTENT_FIXTURE(mxl::tests::mxlDomainFixture, "Grain storage : Not available for continuous flows", "[mxl flows][grain storage]")
 {
     auto const flows = FlowPair{domain, "data/audio_flow.json", "b3bb5be7-9fe9-4324-a5bb-4c70e1084449"};
 
-    auto layout = mxlGrainStorageLayout{};
-    auto slots = std::vector<mxlGrainStorage>(1U);
+    auto layout = mxl::tests::sizedStorageLayout();
+    auto slots = mxl::tests::sizedSlots(1U);
     auto grainInfo = mxlGrainInfo{};
     auto slot = std::uint32_t{0};
 
@@ -373,13 +524,13 @@ TEST_CASE_PERSISTENT_FIXTURE(mxl::tests::mxlDomainFixture, "Grain storage : A fl
     REQUIRE(std::filesystem::file_size(mxl::lib::makeGrainDataFilePath(domain, V210_FLOW_ID, 0U)) == 8192U);
 
     // The layout comes from the backend, whose file holds the slots like host memory.
-    auto layout = mxlGrainStorageLayout{};
+    auto layout = mxl::tests::sizedStorageLayout();
     REQUIRE(mxlFlowReaderGetStorageLayout(flows.reader(), &layout) == MXL_STATUS_OK);
     REQUIRE(std::string_view{layout.storageType} == MXL_PAYLOAD_STORAGE_HOST_POINTER);
 
-    auto writerSlots = std::vector<mxlGrainStorage>(layout.slotCount);
+    auto writerSlots = mxl::tests::sizedSlots(layout.slotCount);
     REQUIRE(mxlFlowWriterMapSlots(flows.writer(), layout.slotCount, writerSlots.data()) == MXL_STATUS_OK);
-    auto readerSlots = std::vector<mxlGrainStorage>(layout.slotCount);
+    auto readerSlots = mxl::tests::sizedSlots(layout.slotCount);
     REQUIRE(mxlFlowReaderMapSlots(flows.reader(), layout.slotCount, readerSlots.data()) == MXL_STATUS_OK);
 
     // A grain written through the writer's mapping is read through the reader's.
@@ -408,7 +559,7 @@ TEST_CASE_PERSISTENT_FIXTURE(mxl::tests::mxlDomainFixture, "Grain storage : A da
     // libmxl does not restrict backends to video. The test backend stores data flows too.
     auto const flows = FlowPair{domain, "data/data_flow.json", "db3bd465-2772-484f-8fac-830b0471258b", TEST_BACKEND_OPTIONS};
 
-    auto layout = mxlGrainStorageLayout{};
+    auto layout = mxl::tests::sizedStorageLayout();
     REQUIRE(mxlFlowReaderGetStorageLayout(flows.reader(), &layout) == MXL_STATUS_OK);
     REQUIRE(std::string_view{layout.storageType} == MXL_PAYLOAD_STORAGE_HOST_POINTER);
     REQUIRE(layout.planeCount == 1U);
@@ -450,9 +601,9 @@ TEST_CASE_PERSISTENT_FIXTURE(mxl::tests::mxlDomainFixture, "Grain storage : Back
 {
     auto const flows = FlowPair{domain, "data/v210_flow.json", V210_FLOW_ID, R"({"payload": {"backend": "test-file", "alignment": 16384}})"};
 
-    auto layout = mxlGrainStorageLayout{};
+    auto layout = mxl::tests::sizedStorageLayout();
     REQUIRE(mxlFlowWriterGetStorageLayout(flows.writer(), &layout) == MXL_STATUS_OK);
-    auto slots = std::vector<mxlGrainStorage>(layout.slotCount);
+    auto slots = mxl::tests::sizedSlots(layout.slotCount);
     REQUIRE(mxlFlowWriterMapSlots(flows.writer(), layout.slotCount, slots.data()) == MXL_STATUS_OK);
 
     // The test backend rounds the distance between slots up to the requested alignment.
@@ -538,9 +689,9 @@ TEST_CASE_PERSISTENT_FIXTURE(mxl::tests::mxlDomainFixture, "Grain storage : A re
     REQUIRE(info.version == 2U);
 
     // The payload is not, and the error says why.
-    auto layout = mxlGrainStorageLayout{};
+    auto layout = mxl::tests::sizedStorageLayout();
     REQUIRE(mxlFlowReaderGetStorageLayout(reader, &layout) == MXL_ERR_UNSUPPORTED_OPERATION);
-    auto slots = std::vector<mxlGrainStorage>(info.config.discrete.grainCount);
+    auto slots = mxl::tests::sizedSlots(info.config.discrete.grainCount);
     REQUIRE(mxlFlowReaderMapSlots(reader, info.config.discrete.grainCount, slots.data()) == MXL_ERR_UNSUPPORTED_OPERATION);
 
     REQUIRE(mxlReleaseFlowReader(instance, reader) == MXL_STATUS_OK);
@@ -590,7 +741,7 @@ TEST_CASE_PERSISTENT_FIXTURE(mxl::tests::mxlDomainFixture, "Grain storage : Payl
     REQUIRE(mxlCreateFlowReader(instance, V210_FLOW_ID, "", &reader) == MXL_STATUS_OK);
     auto info = mxlFlowInfo{};
     REQUIRE(mxlFlowReaderGetInfo(reader, &info) == MXL_STATUS_OK);
-    auto slots = std::vector<mxlGrainStorage>(info.config.discrete.grainCount);
+    auto slots = mxl::tests::sizedSlots(info.config.discrete.grainCount);
     REQUIRE(mxlFlowReaderMapSlots(reader, info.config.discrete.grainCount, slots.data()) == MXL_ERR_UNSUPPORTED_OPERATION);
 
     REQUIRE(mxlReleaseFlowReader(instance, reader) == MXL_STATUS_OK);
@@ -666,7 +817,7 @@ TEST_CASE_PERSISTENT_FIXTURE(mxl::tests::mxlDomainFixture, "Grain storage : Read
     REQUIRE(((socket & perms::others_write) != perms::none) == ((data & perms::others_read) != perms::none));
 
     // The layout carries the backend's storage type and the part the backend defines.
-    auto layout = mxlGrainStorageLayout{};
+    auto layout = mxl::tests::sizedStorageLayout();
     REQUIRE(mxlFlowReaderGetStorageLayout(flows.reader(), &layout) == MXL_STATUS_OK);
     REQUIRE(std::string_view{layout.storageType} == mxl::tests::memfd::STORAGE_TYPE);
     REQUIRE(std::string{mxl::tests::memfd::layoutOf(layout).mediaType} == mxl::tests::memfd::MEDIA_TYPE);
@@ -674,9 +825,9 @@ TEST_CASE_PERSISTENT_FIXTURE(mxl::tests::mxlDomainFixture, "Grain storage : Read
     REQUIRE(layout.planes[0].pitch == TWO_PLANE_LINE_LENGTHS[0]);
     REQUIRE(layout.planes[1].pitch == TWO_PLANE_LINE_LENGTHS[1]);
 
-    auto writerSlots = std::vector<mxlGrainStorage>(layout.slotCount);
+    auto writerSlots = mxl::tests::sizedSlots(layout.slotCount);
     REQUIRE(mxlFlowWriterMapSlots(flows.writer(), layout.slotCount, writerSlots.data()) == MXL_STATUS_OK);
-    auto readerSlots = std::vector<mxlGrainStorage>(layout.slotCount);
+    auto readerSlots = mxl::tests::sizedSlots(layout.slotCount);
     REQUIRE(mxlFlowReaderMapSlots(flows.reader(), layout.slotCount, readerSlots.data()) == MXL_STATUS_OK);
 
     // The reader received its own descriptors for the writer's buffers.
@@ -805,7 +956,7 @@ TEST_CASE_PERSISTENT_FIXTURE(mxl::tests::mxlDomainFixture, "Grain storage : Mapp
     // The writer stops serving its descriptors when it is released. The reader has not received them yet.
     REQUIRE(mxlReleaseFlowWriter(writerInstance, writer) == MXL_STATUS_OK);
     auto const slotCount = configInfo.discrete.grainCount;
-    auto slots = std::vector<mxlGrainStorage>(slotCount);
+    auto slots = mxl::tests::sizedSlots(slotCount);
     REQUIRE(mxlFlowReaderMapSlots(reader, slotCount, slots.data()) == MXL_ERR_INVALID_STATE);
 
     REQUIRE(mxlReleaseFlowReader(readerInstance, reader) == MXL_STATUS_OK);

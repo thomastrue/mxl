@@ -3,11 +3,14 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <vector>
+#include <mxl/flow.h>
 #include "mxl-internal/PathUtils.hpp"
 
 #ifdef __APPLE__
@@ -17,6 +20,21 @@
 
 namespace mxl::tests
 {
+    /** A mxlGrainStorageLayout with its size set, as mxlFlowReaderGetStorageLayout() and mxlFlowWriterGetStorageLayout() take it. */
+    inline mxlGrainStorageLayout sizedStorageLayout() noexcept
+    {
+        auto layout = mxlGrainStorageLayout{};
+        layout.size = sizeof(layout);
+        return layout;
+    }
+
+    /** An array of count mxlGrainStorage with their sizes set, as mxlFlowReaderMapSlots() and mxlFlowWriterMapSlots() take it. */
+    inline std::vector<mxlGrainStorage> sizedSlots(std::size_t count)
+    {
+        auto slot = mxlGrainStorage{};
+        slot.size = sizeof(slot);
+        return std::vector<mxlGrainStorage>(count, slot);
+    }
 
     std::string readFile(std::filesystem::path const& filepath);
 

@@ -23,6 +23,7 @@
 #include <mxl/storage/cuda_device_pointer.h>
 #include <mxl/flow.h>
 #include <mxl/mxl.h>
+#include "CudaTestUtils.hpp"
 
 namespace
 {
@@ -71,7 +72,7 @@ int main(int argc, char** argv)
         return fail("mxlCreateFlowReader", status);
     }
 
-    auto layout = mxlGrainStorageLayout{};
+    auto layout = mxl::tests::cuda::sizedStorageLayout();
     if (auto const status = mxlFlowReaderGetStorageLayout(reader, &layout); status != MXL_STATUS_OK)
     {
         return fail("mxlFlowReaderGetStorageLayout", status);
@@ -81,7 +82,7 @@ int main(int argc, char** argv)
         return fail("checking the storage type", -1);
     }
 
-    auto slots = std::vector<mxlGrainStorage>(layout.slotCount);
+    auto slots = mxl::tests::cuda::sizedSlots(layout.slotCount);
     if (auto const status = mxlFlowReaderMapSlots(reader, layout.slotCount, slots.data()); status != MXL_STATUS_OK)
     {
         return fail("mxlFlowReaderMapSlots", status);
