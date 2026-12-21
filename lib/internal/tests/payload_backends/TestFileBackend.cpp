@@ -16,7 +16,8 @@
  * Compile with MXL_TEST_BACKEND_NAME set to the backend name as a string literal. The tests also build this
  * file with a name that does not match the library name, to check that libmxl rejects it, and with
  * MXL_TEST_BACKEND_CLAIM_GEOMETRY defined, which makes the backend claim to define media types without providing the
- * function that describes their geometry, which libmxl rejects too.
+ * function that describes their geometry, which libmxl rejects too, and with MXL_TEST_BACKEND_CLAIM_SHARING defined,
+ * which makes it claim to share descriptors, which libmxl rejects for a backend of host pointers.
  *
  * MXL_TEST_BACKEND_STORAGE_TYPE sets the storage type the backend reports, MXL_PAYLOAD_STORAGE_HOST_POINTER by
  * default. The tests also build this file with a storage type of its own, which this backend defines as follows: the
@@ -492,6 +493,20 @@ namespace
         return MXL_STATUS_OK;
     }
 
+#ifdef MXL_TEST_BACKEND_CLAIM_SHARING
+    /** Never called: libmxl rejects the backend. */
+    mxlStatus exportNoDescriptors(mxlPayloadBackendInstance, int*, std::uint32_t, std::uint32_t*) noexcept
+    {
+        return MXL_ERR_UNSUPPORTED_OPERATION;
+    }
+
+    /** Never called: libmxl rejects the backend. */
+    mxlStatus importNoDescriptors(mxlPayloadBackendInstance, int const*, std::uint32_t) noexcept
+    {
+        return MXL_ERR_UNSUPPORTED_OPERATION;
+    }
+#endif
+
     /** The function table of this backend. */
     constexpr auto API = mxlPayloadBackendApi{
         .structSize = sizeof(mxlPayloadBackendApi),
@@ -504,14 +519,21 @@ namespace
         .slotStorage = &slotStorage,
         .describeLayout = &describeLayout,
         .mapSlots = &mapSlots,
-#ifdef MXL_TEST_BACKEND_CLAIM_GEOMETRY
+#if defined MXL_TEST_BACKEND_CLAIM_GEOMETRY
         .capabilities = MXL_PAYLOAD_BACKEND_CAP_DESCRIBE_GEOMETRY,
+#elif defined MXL_TEST_BACKEND_CLAIM_SHARING
+        .capabilities = MXL_PAYLOAD_BACKEND_CAP_SHARE_DESCRIPTORS,
 #else
         .capabilities = 0U,
 #endif
         .reserved2 = 0U,
+#ifdef MXL_TEST_BACKEND_CLAIM_SHARING
+        .exportDescriptors = &exportNoDescriptors,
+        .importDescriptors = &importNoDescriptors,
+#else
         .exportDescriptors = nullptr,
         .importDescriptors = nullptr,
+#endif
         .describeGeometry = nullptr,
     };
 }

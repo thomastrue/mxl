@@ -132,6 +132,14 @@ target_compile_definitions(mxl-test-payload-test-bad-geometry
             MXL_TEST_BACKEND_CLAIM_GEOMETRY
     )
 
+# Same backend claiming to share descriptors while it reports host pointers, which the pointer API reads at every grain.
+mxl_add_test_payload_backend(test-host-sharing payload_backends/TestFileBackend.cpp)
+target_compile_definitions(mxl-test-payload-test-host-sharing
+        PRIVATE
+            MXL_TEST_BACKEND_NAME="test-host-sharing"
+            MXL_TEST_BACKEND_CLAIM_SHARING
+    )
+
 # A library without the backend entry point.
 mxl_add_test_payload_backend(test-no-entry payload_backends/NoEntryPointBackend.cpp)
 
