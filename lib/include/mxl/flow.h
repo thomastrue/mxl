@@ -499,9 +499,9 @@ extern "C"
      * \retval MXL_ERR_PERMISSION_DENIED The files of the flow cannot be accessed with the permissions of the process.
      * \retval MXL_ERR_INVALID_STATE The payload of the flow is held by a backend, and its payload descriptor, payload.json in
      *     the flow directory, is missing or invalid.
-     * \retval MXL_ERR_UNSUPPORTED_OPERATION This library cannot open the flow: its data, the header of one of its grains, or
-     *     its payload descriptor has another version, or it has a payload location other than 0, or a data format this library
-     *     does not know.
+     * \retval MXL_ERR_UNSUPPORTED_OPERATION This library cannot open the flow: its data or the header of one of its grains
+     *     has another version, or it has a payload location other than 0, or a data format this library does not know, or
+     *     its payload descriptor is in a format this library does not know, written by another release.
      * \retval MXL_ERR_UNKNOWN Any other failure.
      */
     MXL_EXPORT

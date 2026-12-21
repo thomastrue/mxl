@@ -116,6 +116,15 @@ namespace mxl::lib
         virtual mxlGrainStorage slotStorage(std::size_t slot) const = 0;
 
         /**
+         * The number of payload bytes a slot holds. Readers and writers refuse a grain whose grainSize is larger.
+         * The value never comes from a grain header, which any process that can write to the flow can change.
+         * \param[in] slot The slot.
+         * \return The number of bytes, or 0 if slot is not less than slotCount().
+         */
+        [[nodiscard]]
+        virtual std::size_t slotCapacity(std::size_t slot) const noexcept = 0;
+
+        /**
          * Complete the storage layout of the flow.
          *
          * The caller passes a default layout: version, size, storage type, slot count and plane count set, and
@@ -187,6 +196,13 @@ namespace mxl::lib
         mxlGrainStorage slotStorage(std::size_t slot) const override;
 
         /**
+         * \see PayloadStorage::slotCapacity()
+         * The size of the grain segment mapped after the grain header.
+         */
+        [[nodiscard]]
+        std::size_t slotCapacity(std::size_t slot) const noexcept override;
+
+        /**
          * \see PayloadStorage::describeLayout()
          * Host storage keeps the default planes, which match the payload that follows each grain header.
          */
@@ -201,6 +217,8 @@ namespace mxl::lib
     private:
         /** Host address of the payload of each slot, indexed by slot. */
         std::vector<void*> _slotPayloads;
+        /** Number of payload bytes mapped after the header of each slot, indexed by slot. */
+        std::vector<std::size_t> _slotCapacities;
     };
 
     /**

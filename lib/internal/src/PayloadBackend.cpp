@@ -360,7 +360,7 @@ namespace mxl::lib
             throw PayloadStorageError{status, fmt::format("Payload backend '{}' failed to prepare the flow storage.", api.name)};
         }
         auto result = std::unique_ptr<PluginPayloadStorage>{
-            new PluginPayloadStorage{api, instance, info.grainCount, {}}
+            new PluginPayloadStorage{api, instance, info.grainCount, static_cast<std::size_t>(info.grainPayloadSize), {}}
         };
         if (result->sharesDescriptors())
         {
@@ -378,15 +378,16 @@ namespace mxl::lib
             throw PayloadStorageError{status, fmt::format("Payload backend '{}' failed to open the flow storage.", api.name)};
         }
         return std::unique_ptr<PluginPayloadStorage>{
-            new PluginPayloadStorage{api, instance, info.grainCount, flowDir}
+            new PluginPayloadStorage{api, instance, info.grainCount, static_cast<std::size_t>(info.grainPayloadSize), flowDir}
         };
     }
 
     PluginPayloadStorage::PluginPayloadStorage(mxlPayloadBackendApi const& api, mxlPayloadBackendInstance instance, std::size_t slotCount,
-        std::filesystem::path readerFlowDir) noexcept
+        std::size_t slotCapacity, std::filesystem::path readerFlowDir) noexcept
         : _api{&api}
         , _instance{instance}
         , _slotCount{slotCount}
+        , _slotCapacity{slotCapacity}
         , _readerFlowDir{std::move(readerFlowDir)}
         , _server{}
         , _descriptorsMutex{}
@@ -481,6 +482,11 @@ namespace mxl::lib
         return _slotCount;
     }
 
+    std::size_t PluginPayloadStorage::slotCapacity(std::size_t slot) const noexcept
+    {
+        return (slot < _slotCount) ? _slotCapacity : 0U;
+    }
+
     mxlGrainStorage PluginPayloadStorage::slotStorage(std::size_t slot) const
     {
         if (slot >= _slotCount)
@@ -522,9 +528,11 @@ namespace mxl::lib
         }
     }
 
-    UnavailablePayloadStorage::UnavailablePayloadStorage(std::string type, std::size_t slotCount, mxlStatus status, std::string reason)
+    UnavailablePayloadStorage::UnavailablePayloadStorage(std::string type, std::size_t slotCount, std::size_t slotCapacity, mxlStatus status,
+        std::string reason)
         : _type{std::move(type)}
         , _slotCount{slotCount}
+        , _slotCapacity{slotCapacity}
         , _status{status}
         , _reason{std::move(reason)}
     {}
@@ -542,6 +550,11 @@ namespace mxl::lib
     mxlGrainStorage UnavailablePayloadStorage::slotStorage(std::size_t) const
     {
         throw PayloadStorageError{_status, _reason};
+    }
+
+    std::size_t UnavailablePayloadStorage::slotCapacity(std::size_t slot) const noexcept
+    {
+        return (slot < _slotCount) ? _slotCapacity : 0U;
     }
 
     void UnavailablePayloadStorage::describeLayout(mxlGrainStorageLayout&) const

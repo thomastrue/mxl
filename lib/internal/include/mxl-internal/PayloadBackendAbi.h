@@ -113,7 +113,11 @@ extern "C"
         uint32_t structSize;
         /** Number of ring buffer slots, equal to the grain count of the flow. */
         uint32_t grainCount;
-        /** Size in bytes of the payload of one grain, as recorded in mxlGrainInfo.grainSize. */
+        /**
+         * Size in bytes of the payload of one grain. Every slot must hold at least this many bytes: libmxl lets
+         * writers commit, and readers read, grains whose mxlGrainInfo.grainSize is up to this size. open() fails, or
+         * the import of the payload fails, if the storage the writer created is smaller.
+         */
         uint64_t grainPayloadSize;
         /** MXL_PAYLOAD_BACKEND_ACCESS_READ_ONLY or MXL_PAYLOAD_BACKEND_ACCESS_READ_WRITE. */
         uint32_t accessMode;

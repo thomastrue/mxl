@@ -122,10 +122,12 @@ A flow created with a backend differs from a host flow in four ways:
 
 - It uses flow data version 2 (`FLOW_DATA_VERSION_PAYLOAD_BACKEND`). SDK releases that only know version 1 refuse to open it, instead of reading past the end of a grain file.
 - Its grain files hold only the 8 KiB grain header.
-- Its directory holds `payload.json`, written by libmxl. It records the version of its format, the backend name and the name of the storage type the backend reports. The backend writes the files it needs next to it, for example the exported memory handle.
+- Its directory holds `payload.json`, written by libmxl. It records the version of its format, the backend name, the name of the storage type the backend reports, the size of a grain's payload and the number of slices in a grain. The backend writes the files it needs next to it, for example the exported memory handle.
 - The backend prepares its storage in the temporary directory, before the rename that publishes the flow. If the backend cannot be loaded or fails, nothing is published.
 
 A reader opens such a flow by loading the backend named in `payload.json` and opening its storage, which does not map anything. If the backend cannot be used in the reader's process, for example because it is not installed or its device runtime is missing, the reader is still created and can read the flow metadata. `mxlFlowReaderGetStorageLayout` and `mxlFlowReaderMapSlots` then return `MXL_ERR_UNSUPPORTED_OPERATION`.
+
+Readers and writers refuse a grain whose `grainSize` is larger than its slot holds: a reader with `MXL_ERR_INVALID_STATE`, a writer's commit with `MXL_ERR_INVALID_ARG`. Each payload storage reports how many bytes its slots hold, and libmxl records that when the flow is opened, so the check is a lookup. The built-in host storage holds what is mapped after the grain header. A backend holds the grain payload size of `payload.json` in every slot: libmxl passes it to the backend in `mxlPayloadBackendFlowInfo.grainPayloadSize`, and the backend refuses storage that is smaller. A reader takes that size and the number of slices from `payload.json`, not from a grain header, which any process that can write to the flow can change. A reader that cannot use the backend uses the same size, so it can still read the grain headers.
 
 The tests use the file backed test backend (`test-file`) to run this whole path without a GPU. It is built next to the flow test executable, because libmxl only loads backends from the directory of the binary that contains its code, and never installed.
 
