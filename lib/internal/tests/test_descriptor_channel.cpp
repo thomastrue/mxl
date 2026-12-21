@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2025 Contributors to the Media eXchange Layer project.
 // SPDX-License-Identifier: Apache-2.0
 
+#include <chrono>
 #include <cstddef>
 #include <cstring>
 #include <filesystem>
@@ -114,6 +115,23 @@ namespace
         REQUIRE(path.string().size() < sizeof(address.sun_path));
         std::memcpy(address.sun_path, path.c_str(), path.string().size() + 1U);
         REQUIRE(::bind(fd.get(), reinterpret_cast<sockaddr const*>(&address), sizeof(address)) == 0);
+    }
+
+    /**
+     * Connect to a socket without sending anything, as a stalled or hostile client does.
+     * \param[in] path The socket.
+     * \return The connected socket.
+     */
+    UniqueFd connectSilently(fs::path const& path)
+    {
+        auto fd = UniqueFd{::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)};
+        REQUIRE(fd.get() >= 0);
+        auto address = sockaddr_un{};
+        address.sun_family = AF_UNIX;
+        REQUIRE(path.string().size() < sizeof(address.sun_path));
+        std::memcpy(address.sun_path, path.c_str(), path.string().size() + 1U);
+        REQUIRE(::connect(fd.get(), reinterpret_cast<sockaddr const*>(&address), sizeof(address)) == 0);
+        return fd;
     }
 
     /**
@@ -255,3 +273,56 @@ TEST_CASE("Descriptor channel: a server removes only its own socket", "[descript
     }
     REQUIRE(fs::exists(fs::symlink_status(socketPath)));
 }
+
+TEST_CASE("Descriptor channel: a client that sends nothing holds up nobody", "[descriptor channel]")
+{
+    auto const directory = TempDirectory{};
+    auto const socketPath = directory.path / PAYLOAD_SOCKET_FILE_NAME;
+    auto const files = openFiles(2);
+    auto const start = std::chrono::steady_clock::now();
+    {
+        auto const server = DescriptorServer{socketPath, numbers(files), makeReference(directory.path, 0644)};
+        auto const silent = connectSilently(socketPath);
+
+        // Other readers are served at once, well before the silent client's connection times out.
+        for (auto i = 0; i < 10; ++i)
+        {
+            REQUIRE(receiveDescriptors(socketPath).size() == 2U);
+        }
+        REQUIRE(std::chrono::steady_clock::now() - start < std::chrono::seconds{2});
+    }
+    // Stopping the server does not wait for the silent client either.
+    REQUIRE(std::chrono::steady_clock::now() - start < std::chrono::seconds{2});
+}
+
+#ifdef __linux__
+TEST_CASE("Descriptor channel: a reader gives up when the listen backlog stays full", "[descriptor channel]")
+{
+    // A listener that accepts nothing, with the smallest backlog, which one pending connection fills.
+    auto const directory = TempDirectory{};
+    auto const socketPath = directory.path / PAYLOAD_SOCKET_FILE_NAME;
+    auto const listener = UniqueFd{::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)};
+    REQUIRE(listener.get() >= 0);
+    auto address = sockaddr_un{};
+    address.sun_family = AF_UNIX;
+    std::memcpy(address.sun_path, socketPath.c_str(), socketPath.string().size() + 1U);
+    REQUIRE(::bind(listener.get(), reinterpret_cast<sockaddr const*>(&address), sizeof(address)) == 0);
+    REQUIRE(::listen(listener.get(), 0) == 0);
+    auto pending = std::vector<UniqueFd>{};
+    for (auto i = 0; i < 2; ++i)
+    {
+        auto fd = UniqueFd{::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0)};
+        REQUIRE(fd.get() >= 0);
+        if (::connect(fd.get(), reinterpret_cast<sockaddr const*>(&address), sizeof(address)) != 0)
+        {
+            REQUIRE(errno == EAGAIN);
+            break;
+        }
+        pending.push_back(std::move(fd));
+    }
+
+    auto const start = std::chrono::steady_clock::now();
+    REQUIRE_THROWS_AS(receiveDescriptors(socketPath), std::system_error);
+    REQUIRE(std::chrono::steady_clock::now() - start < std::chrono::seconds{10});
+}
+#endif

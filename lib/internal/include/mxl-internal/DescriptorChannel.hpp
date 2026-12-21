@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -57,7 +59,10 @@ namespace mxl::lib
      * containers that share the directory, can receive duplicates of them.
      *
      * A thread accepts connections and sends every client all the descriptors with SCM_RIGHTS, in several messages
-     * when there are more than one message can carry. Connecting requires write permission on the socket file, so the
+     * when there are more than one message can carry. It serves its clients together, without blocking on any of
+     * them: a client that sends nothing, or does not read its reply, holds only its own connection, which is closed
+     * once it has been open for longer than a timeout. At most a fixed number of connections are open at once; others
+     * wait in the listen backlog. Connecting requires write permission on the socket file, so the
      * server gives write permission on it to the owner, group and others that may read a reference file, the flow's
      * data file. Whoever may read the flow may then receive its payload, and nobody else.
      *
@@ -89,14 +94,33 @@ namespace mxl::lib
         DescriptorServer& operator=(DescriptorServer&&) = delete;
 
     private:
+        /** A connection being served. */
+        struct Client
+        {
+            UniqueFd socket;                                ///< The connected socket, non-blocking.
+            std::chrono::steady_clock::time_point deadline; ///< When the connection is closed if not done.
+            std::size_t requestBytes{0};                    ///< How many bytes of the request have arrived.
+            bool replying{false};                           ///< Whether the request is complete and the reply is being sent.
+            std::size_t sent{0};                            ///< How many descriptors have been sent.
+            std::byte request[32]{};                        ///< The request as it arrives. Larger than any request.
+        };
+
         /** Accept and serve connections until stopped. */
         void serve() noexcept;
 
         /**
-         * Send all descriptors to one client.
-         * \param[in] client The connected client socket.
+         * Accept the connections that are waiting, as many as there is room for.
+         * \param[in,out] clients The connections being served.
+         * \param[out] out_retryAt Set when accept() ran out of resources: when to try again.
          */
-        void serveClient(int client) const noexcept;
+        void acceptClients(std::vector<Client>& clients, std::chrono::steady_clock::time_point& out_retryAt) const noexcept;
+
+        /**
+         * Read what has arrived of a client's request, and once it is complete, send what fits of the reply.
+         * \param[in,out] client The connection.
+         * \return true if the connection is still being served, false if it is done or failed, and must be closed.
+         */
+        bool serveClient(Client& client) const noexcept;
 
         /** Remove the socket file if it still is the one this server bound. */
         void removeSocket() const noexcept;
