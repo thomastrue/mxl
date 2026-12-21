@@ -116,7 +116,7 @@ Errors:
 
 - Invalid `payload` options return `MXL_ERR_INVALID_ARG`, whether libmxl or the backend rejects them.
 - A backend that is not installed returns `MXL_ERR_UNSUPPORTED_OPERATION`. So does device memory for a data or audio flow, and any backend for an audio flow.
-- A flow whose payload is held by a backend has exactly one writer. A second writer for it returns `MXL_ERR_CONFLICT`, and so does a writer that asks for a backend when the flow already exists with built-in storage.
+- A flow whose payload is held by a backend has exactly one writer. A second writer for it returns `MXL_ERR_CONFLICT`, and so does a writer that asks for a backend when the flow already exists with built-in storage. A flow that no writer holds any more, for example because its writer crashed, is replaced by the next writer, which creates it anew. Writers hold a shared lock on the flow's data file for as long as they exist; the replacing writer locks that file exclusively, and holds the lock until its own flow is published, so that two writers that restart together do not both replace it. A writer of a flow with built-in storage joins an existing flow, as before.
 
 A flow created with a backend differs from a host flow in four ways:
 

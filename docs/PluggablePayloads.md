@@ -66,7 +66,7 @@ libmxl searches the absolute directories in `MXL_PAYLOAD_PLUGIN_PATH`, separated
 
 A writer loads the library before any flow directory is created. A missing library returns `MXL_ERR_UNSUPPORTED_OPERATION` and publishes nothing. A reader loads the library named in `payload.json` while opening the flow. If that load fails, the reader is still created and can read flow metadata. `mxlFlowReaderGetStorageLayout` and `mxlFlowReaderMapSlots` then return `MXL_ERR_UNSUPPORTED_OPERATION`. Opening a reader does not import device memory. `MapSlots` does that.
 
-A backend flow has one writer. A second writer returns `MXL_ERR_CONFLICT`. Invalid `payload` options return `MXL_ERR_INVALID_ARG`. Continuous and event flows keep their payload in host memory.
+A backend flow has one writer. A second writer returns `MXL_ERR_CONFLICT`, unless the first one is gone, for example because it crashed: the second writer then replaces the flow. Invalid `payload` options return `MXL_ERR_INVALID_ARG`. Continuous and event flows keep their payload in host memory.
 
 ## The backend interface
 

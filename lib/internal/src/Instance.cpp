@@ -11,10 +11,8 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
-#include <fcntl.h>
 #include <unistd.h>
 #include <uuid.h>
-#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <fmt/format.h>
@@ -412,34 +410,19 @@ namespace mxl::lib
                 {
                     continue;
                 }
-                auto const flowDataFile = mxl::lib::makeFlowDataFilePath(_flowManager.getDomain(), entry.path().stem().string());
-                if (!std::filesystem::exists(flowDataFile))
+                // The flow is removed while it is locked, so that no writer joins it meanwhile, and only if it is still the
+                // flow that was locked, not one that a writer created again since.
+                try
                 {
-                    MXL_DEBUG("Flow data file {} does not exist", flowDataFile.string());
-                    continue;
+                    if (_flowManager.removeAbandonedFlow(entry.path()))
+                    {
+                        ++count;
+                    }
                 }
-
-#ifdef __APPLE__
-                constexpr auto flags = O_RDONLY | O_CLOEXEC;
-#else
-                constexpr auto flags = O_RDONLY | O_CLOEXEC | O_NOATIME;
-#endif
-                auto const fd = ::open(flowDataFile.c_str(), flags);
-                // An exclusive lock indicates that no producer is using the flow.
-                auto const active = ::flock(fd, LOCK_EX | LOCK_NB) < 0;
-                ::close(fd);
-                if (active)
+                catch (std::filesystem::filesystem_error const& e)
                 {
-                    continue;
+                    MXL_DEBUG("Failed to remove '{}': {}", entry.path().string(), e.what());
                 }
-                auto ec = std::error_code{};
-                std::filesystem::remove_all(entry.path(), ec);
-                if (ec)
-                {
-                    MXL_DEBUG("Failed to remove '{}': {} (error code {})", entry.path().string(), ec.message(), ec.value());
-                    continue;
-                }
-                ++count;
             }
         }
         catch (std::exception const& e)

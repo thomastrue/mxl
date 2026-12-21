@@ -13,6 +13,7 @@
 #include <system_error>
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <picojson/picojson.h>
 #include <mxl/flow.h>
@@ -81,6 +82,77 @@ namespace mxl::lib
             }
 
             return true;
+        }
+
+        /**
+         * An exclusive lock on the data file of a published flow that no writer holds. Writers hold a shared lock on that
+         * file for as long as they exist, and readers hold none, so the lock is taken only if the flow has no writer, for
+         * example because its writer crashed. It is released when this object is destroyed.
+         */
+        class AbandonedFlowLock
+        {
+        public:
+            /**
+             * Try to lock the flow in flowDirectory.
+             * \param[in] flowDirectory The directory of the flow.
+             */
+            explicit AbandonedFlowLock(std::filesystem::path const& flowDirectory) noexcept
+                : _fd{::open(makeFlowDataFilePath(flowDirectory).c_str(), O_RDONLY | O_CLOEXEC)}
+                , _locked{false}
+            {
+                if ((_fd < 0) || (::flock(_fd, LOCK_EX | LOCK_NB) < 0))
+                {
+                    return;
+                }
+                // The lock is on the file that was in the directory when it was opened. If another process replaced the
+                // flow meanwhile, the directory holds another file, which this lock does not protect.
+                struct stat locked{};
+                struct stat current{};
+                _locked = (::fstat(_fd, &locked) == 0) && (::stat(makeFlowDataFilePath(flowDirectory).c_str(), &current) == 0) &&
+                          (locked.st_dev == current.st_dev) && (locked.st_ino == current.st_ino);
+            }
+
+            ~AbandonedFlowLock()
+            {
+                if (_fd >= 0)
+                {
+                    ::close(_fd);
+                }
+            }
+
+            AbandonedFlowLock(AbandonedFlowLock const&) = delete;
+            AbandonedFlowLock& operator=(AbandonedFlowLock const&) = delete;
+
+            /** \return Whether the flow has no writer, and is locked so that none can join it while the lock is held. */
+            [[nodiscard]]
+            explicit operator bool() const noexcept
+            {
+                return _locked;
+            }
+
+        private:
+            int _fd;
+            bool _locked;
+        };
+
+        /**
+         * Replace a published flow that no writer holds with the flow prepared in source, publishing it in dest.
+         * \param[in] source The temporary directory of the new flow.
+         * \param[in] dest The directory of the published flow.
+         * \return true if source was published in place of the flow in dest, false if that flow has a writer.
+         */
+        bool replaceAbandonedFlow(std::filesystem::path const& source, std::filesystem::path const& dest)
+        {
+            // The lock is held until the new flow is published, so that two writers that restart together do not both
+            // replace the flow: the second one finds the first one's flow, which its writer holds.
+            auto const lock = AbandonedFlowLock{dest};
+            if (!lock)
+            {
+                return false;
+            }
+            MXL_WARN("Replacing the flow in '{}', which no writer holds.", dest.string());
+            std::filesystem::remove_all(dest);
+            return publishFlowDirectory(source, dest);
         }
 
         /**
@@ -451,6 +523,13 @@ namespace mxl::lib
         {
             return {true, std::move(flowData)};
         }
+        // A flow whose payload is held by a backend accepts only one writer, so a writer that restarts after a crash would
+        // be refused until the flow is garbage collected. If no writer holds such a flow, this one replaces it. A writer
+        // of a flow with built-in storage joins the existing flow instead, as before.
+        if ((storageSpec.usesBackend() || exists(makePayloadDescriptorFilePath(finalDir))) && replaceAbandonedFlow(tempDirectory, finalDir))
+        {
+            return {true, std::move(flowData)};
+        }
         // Another writer created the flow first. Release the storage prepared for it before opening the existing one.
         flowData.reset();
         auto existingFlowData = dynamic_pointer_cast<DiscreteFlowData>(openFlow(flowId, AccessMode::READ_WRITE));
@@ -781,6 +860,17 @@ namespace mxl::lib
             // This makes the method effectively noexcept while indicating failure
             return false;
         }
+    }
+
+    bool FlowManager::removeAbandonedFlow(std::filesystem::path const& flowDirectory) const
+    {
+        auto const lock = AbandonedFlowLock{flowDirectory};
+        if (!lock)
+        {
+            return false;
+        }
+        std::filesystem::remove_all(flowDirectory);
+        return true;
     }
 
     std::vector<uuids::uuid> FlowManager::listFlows() const
