@@ -491,12 +491,14 @@ extern "C"
      * \param[in] options (optional) Reader options in JSON, can be NULL. The keys of the optional "payload" object are passed to
      *     the backend that holds the payload of the flow, which validates them, for example the device on which this process
      *     accesses the payload. Readers cannot select the storage, so "backend" is not accepted. Flows with the
-     *     built-in host storage ignore these keys. Only the options of the call that creates the reader are used.
+     *     built-in host storage ignore these keys. A later call for the same flow on this instance must give the same
+     *     "payload" object, even for such flows; a reader with other options needs another instance.
      * \param[out] reader A pointer to a memory location where the flow reader will be written.
      * \retval MXL_STATUS_OK The reader was created, or another reference to it obtained.
      * \retval MXL_ERR_INVALID_ARG The instance, the flow id, the options or the reader pointer is not valid.
      * \retval MXL_ERR_FLOW_NOT_FOUND There is no flow with this id in the domain.
      * \retval MXL_ERR_PERMISSION_DENIED The files of the flow cannot be accessed with the permissions of the process.
+     * \retval MXL_ERR_CONFLICT This instance already has a reader for the flow, created with another "payload" object.
      * \retval MXL_ERR_INVALID_STATE The payload of the flow is held by a backend, and its payload descriptor, payload.json in
      *     the flow directory, is missing or invalid.
      * \retval MXL_ERR_UNSUPPORTED_OPERATION This library cannot open the flow: its data, the header of one of its grains, or

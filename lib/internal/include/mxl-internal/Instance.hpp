@@ -77,11 +77,12 @@ namespace mxl::lib
         ///
         /// \param[in] flowId The id of the flow to obtain a reader for.
         /// \param[in] options Reader options in JSON, or empty. The keys of the optional "payload" object are passed to the
-        ///     backend that holds the payload of the flow. Only the options of the call that creates the reader are used. Later
-        ///     calls for the same flow return the existing reader.
+        ///     backend that holds the payload of the flow. Later calls for the same flow return the existing reader, and must
+        ///     give the same "payload" object.
         /// \return A pointer to the flow reader. Each successful call must be paired with a call to releaseReader().
         /// \throws std::invalid_argument if the options are not a JSON object.
-        /// \throws PayloadStorageError with MXL_ERR_INVALID_ARG if the "payload" object is invalid, with the backend's status if
+        /// \throws PayloadStorageError with MXL_ERR_INVALID_ARG if the "payload" object is invalid, with MXL_ERR_CONFLICT if this
+        ///     instance already has a reader for the flow, opened with another "payload" object, with the backend's status if
         ///     the backend rejects it, or as FlowManager::openFlowWithPayloadOptions().
         ///
         FlowReader* getFlowReaderWithOptions(std::string const& flowId, std::string const& options);
@@ -164,6 +165,21 @@ namespace mxl::lib
             std::uint64_t mutable _refCount;
         };
 
+        /** A flow reader, and the payload options it was opened with. */
+        struct OpenReader
+        {
+            /**
+             * \param[in] reader The reader.
+             * \param[in] payloadOptions The payload options it was opened with.
+             */
+            OpenReader(std::unique_ptr<FlowReader>&& reader, std::string payloadOptions) noexcept;
+
+            /** The reader, shared by the calls that obtained it. */
+            RefCounted<FlowReader> reader;
+            /** The payload options the reader was opened with, as FlowOptionsParser::getReaderPayloadOptions() returns them. */
+            std::string payloadOptions;
+        };
+
     private:
         std::pair<std::unique_ptr<FlowData>, bool> createOrOpenDiscreteFlowData(std::string const& flowDef, FlowParser const&,
             FlowOptionsParser const&);
@@ -185,7 +201,7 @@ namespace mxl::lib
         std::unique_ptr<FlowIoFactory> _flowIoFactory;
 
         /// Maps flow uuids to flow readers.
-        std::map<uuids::uuid, RefCounted<FlowReader>> _readers;
+        std::map<uuids::uuid, OpenReader> _readers;
         /// Maps flow uuids to flow writers.
         std::map<uuids::uuid, RefCounted<FlowWriter>> _writers;
 

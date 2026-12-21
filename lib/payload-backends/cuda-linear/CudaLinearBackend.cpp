@@ -829,10 +829,23 @@ namespace
             return status;
         }
 
+        // The device on which the reader asked to access the payload, if it asked for one.
+        auto requestedOrdinal = -1;
+        if (instance.requestedUuid.has_value())
+        {
+            if (auto const status = CudaDriver::instance().findDevice(*instance.requestedUuid, requestedOrdinal); status != MXL_STATUS_OK)
+            {
+                return (status == MXL_ERR_NOT_FOUND) ? MXL_ERR_INVALID_ARG : status;
+            }
+        }
+
         try
         {
-            // A reader in the writer's process shares the writer's allocation.
-            if (auto allocation = LocalRegistry::instance().lookup(instance.registryKey); allocation != nullptr)
+            // A reader in the writer's process, on the writer's device, shares the writer's allocation. One that asked for
+            // another device imports it below, as a reader in another process does: the writer's mapping grants access to
+            // the writer's device only.
+            if (auto allocation = LocalRegistry::instance().lookup(instance.registryKey);
+                (allocation != nullptr) && ((requestedOrdinal < 0) || (requestedOrdinal == allocation->ordinal)))
             {
                 if (instance.importedFd >= 0)
                 {
@@ -856,14 +869,7 @@ namespace
             return (status == MXL_ERR_NOT_FOUND) ? MXL_ERR_UNSUPPORTED_OPERATION : status;
         }
 
-        auto localOrdinal = ownerOrdinal;
-        if (instance.requestedUuid.has_value())
-        {
-            if (auto const status = CudaDriver::instance().findDevice(*instance.requestedUuid, localOrdinal); status != MXL_STATUS_OK)
-            {
-                return (status == MXL_ERR_NOT_FOUND) ? MXL_ERR_INVALID_ARG : status;
-            }
-        }
+        auto const localOrdinal = (requestedOrdinal >= 0) ? requestedOrdinal : ownerOrdinal;
 
         if (instance.importedFd < 0)
         {
