@@ -458,7 +458,8 @@ extern "C"
      *     All other keys belong to the backend, which validates them, for example the device to allocate on. Invalid "payload"
      *     options return MXL_ERR_INVALID_ARG. A backend that is not installed, and a flow that the backend cannot store, return
      *     MXL_ERR_UNSUPPORTED_OPERATION. A flow whose payload is held by a backend accepts only one writer: creating a second
-     *     writer for it returns MXL_ERR_CONFLICT.
+     *     writer for it returns MXL_ERR_CONFLICT. If no writer holds such a flow any more, for example because its writer
+     *     crashed, the new writer replaces it, and created is set to true.
      * \param[out] writer A pointer to a memory location where the created flow writer will be written.
      * \param[out] configInfo (optional) A pointer to an mxlFlowConfigInfo structure.
      *     If not the null pointer, this structure will be updated with the flow information after the flow is created.

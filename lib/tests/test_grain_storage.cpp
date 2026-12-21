@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2025 Contributors to the Media eXchange Layer project.
 // SPDX-License-Identifier: Apache-2.0
 
+#include <cerrno>
+#include <csignal>
 #include <cstdint>
 #include <cstring>
 #include <algorithm>
@@ -11,8 +13,12 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <poll.h>
+#include <spawn.h>
+#include <unistd.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <mxl/flow.h>
@@ -509,6 +515,113 @@ TEST_CASE_PERSISTENT_FIXTURE(mxl::tests::mxlDomainFixture, "Grain storage : A ba
         auto const flows = FlowPair{domain, "data/v210_flow.json", V210_FLOW_ID};
         REQUIRE(tryCreateWriter(domain, "data/v210_flow.json", TEST_BACKEND_OPTIONS) == MXL_ERR_CONFLICT);
     }
+}
+
+namespace
+{
+    /**
+     * Create a writer in another process, then kill that process without releasing the writer, as a crash would.
+     * \param[in] domain The MXL domain.
+     * \param[in] flowDefFile Path of the flow definition to create.
+     * \param[in] options Options passed to mxlCreateFlowWriter().
+     */
+    void crashWriter(std::filesystem::path const& domain, char const* flowDefFile, char const* options)
+    {
+        auto ready = std::array<int, 2>{-1, -1};
+        REQUIRE(::pipe(ready.data()) == 0); // NOLINT(android-cloexec-pipe): the write end must survive exec.
+        auto arguments = std::array<std::string, 5>{
+            MXL_WRITER_CRASH_WORKER, domain.string(), std::filesystem::absolute(flowDefFile).string(), options, std::to_string(ready[1])};
+        auto argv = std::array<char*, 6>{};
+        for (auto i = std::size_t{0}; i < arguments.size(); ++i)
+        {
+            argv[i] = arguments[i].data();
+        }
+        // The worker links libmxl, which looks for backends in its own directory, not in the one the test backends are
+        // built in.
+        auto pluginPath = std::string{"MXL_PAYLOAD_PLUGIN_PATH="} + MXL_TEST_PAYLOAD_BACKEND_DIR;
+        auto environment = std::array<char*, 2>{pluginPath.data(), nullptr};
+        auto pid = pid_t{-1};
+        auto const spawned = ::posix_spawn(&pid, argv[0], nullptr, nullptr, argv.data(), environment.data());
+        ::close(ready[1]);
+
+        // The worker writes one byte once its writer exists, or exits, which closes the pipe.
+        auto token = char{};
+        auto watched = pollfd{.fd = ready[0], .events = POLLIN, .revents = 0};
+        auto const got = ((spawned == 0) && (::poll(&watched, 1, 10000) == 1)) ? ::read(ready[0], &token, 1) : -1;
+        ::close(ready[0]);
+        auto status = 0;
+        if (spawned == 0)
+        {
+            ::kill(pid, SIGKILL);
+            while ((::waitpid(pid, &status, 0) < 0) && (errno == EINTR))
+            {
+            }
+        }
+        REQUIRE(spawned == 0);
+        REQUIRE(got == 1);
+        REQUIRE(token == 'R');
+        REQUIRE(WIFSIGNALED(status));
+    }
+}
+
+TEST_CASE_PERSISTENT_FIXTURE(mxl::tests::mxlDomainFixture, "Grain storage : A writer replaces a backend flow whose writer crashed",
+    "[mxl flows][grain storage]")
+{
+    // The new writer may use the backend too, or the built-in storage.
+    auto const* const newWriterOptions = GENERATE(TEST_BACKEND_OPTIONS, "");
+    CAPTURE(newWriterOptions);
+
+    crashWriter(domain, "data/v210_flow.json", TEST_BACKEND_OPTIONS);
+    REQUIRE(flowDirectoryExists(V210_FLOW_ID));
+
+    // A flow held by a backend has one writer, but the one that crashed holds it no more, so a writer started again
+    // creates the flow anew rather than being refused until garbage collection.
+    auto const flowDef = mxl::tests::readFile("data/v210_flow.json");
+    auto instance = mxlCreateInstance(domain.string().c_str(), "");
+    REQUIRE(instance != nullptr);
+    mxlFlowWriter writer = nullptr;
+    auto created = false;
+    REQUIRE(mxlCreateFlowWriter(instance, flowDef.c_str(), newWriterOptions, &writer, nullptr, &created) == MXL_STATUS_OK);
+    REQUIRE(created);
+
+    // The new writer holds its flow: another writer is refused, and garbage collection leaves the flow.
+    REQUIRE(tryCreateWriter(domain, "data/v210_flow.json", TEST_BACKEND_OPTIONS) == MXL_ERR_CONFLICT);
+    REQUIRE(mxlGarbageCollectFlows(instance) == MXL_STATUS_OK);
+    REQUIRE(flowDirectoryExists(V210_FLOW_ID));
+
+    REQUIRE(mxlReleaseFlowWriter(instance, writer) == MXL_STATUS_OK);
+    mxlDestroyInstance(instance);
+}
+
+TEST_CASE_PERSISTENT_FIXTURE(mxl::tests::mxlDomainFixture, "Grain storage : A writer joins a host flow whose writer crashed",
+    "[mxl flows][grain storage]")
+{
+    crashWriter(domain, "data/v210_flow.json", "");
+
+    // A flow with built-in storage accepts several writers, so a writer started again joins it, as before.
+    auto const flowDef = mxl::tests::readFile("data/v210_flow.json");
+    auto instance = mxlCreateInstance(domain.string().c_str(), "");
+    REQUIRE(instance != nullptr);
+    mxlFlowWriter writer = nullptr;
+    auto created = true;
+    REQUIRE(mxlCreateFlowWriter(instance, flowDef.c_str(), "", &writer, nullptr, &created) == MXL_STATUS_OK);
+    REQUIRE_FALSE(created);
+    REQUIRE(mxlReleaseFlowWriter(instance, writer) == MXL_STATUS_OK);
+    mxlDestroyInstance(instance);
+}
+
+TEST_CASE_PERSISTENT_FIXTURE(mxl::tests::mxlDomainFixture, "Grain storage : Garbage collection removes only the flows that no writer holds",
+    "[mxl flows][grain storage]")
+{
+    crashWriter(domain, "data/v210_flow.json", TEST_BACKEND_OPTIONS);
+    auto const held = FlowPair{domain, "data/v210_flow_01.json", "6fbec3b1-1b0f-417d-9059-8b94a47197ed"};
+
+    auto instance = mxlCreateInstance(domain.string().c_str(), "");
+    REQUIRE(instance != nullptr);
+    REQUIRE(mxlGarbageCollectFlows(instance) == MXL_STATUS_OK);
+    REQUIRE_FALSE(flowDirectoryExists(V210_FLOW_ID));
+    REQUIRE(flowDirectoryExists("6fbec3b1-1b0f-417d-9059-8b94a47197ed"));
+    mxlDestroyInstance(instance);
 }
 
 TEST_CASE_PERSISTENT_FIXTURE(mxl::tests::mxlDomainFixture, "Grain storage : A reader without the backend can read metadata",

@@ -197,6 +197,16 @@ namespace mxl::lib
         bool deleteFlow(uuids::uuid const& flowId);
 
         ///
+        /// Remove a published flow that no writer holds, such as one whose writer crashed. Writers hold a shared lock on
+        /// the flow's data file for as long as they exist, so the flow is removed only if that file can be locked
+        /// exclusively, and while the lock is held.
+        /// \param flowDirectory The directory of the flow.
+        /// \return true if the flow was removed, false if a writer holds it, or it has no data file.
+        /// \throws std::filesystem::filesystem_error if the flow cannot be removed.
+        ///
+        bool removeAbandonedFlow(std::filesystem::path const& flowDirectory) const;
+
+        ///
         /// \return List all flows on disk.
         ///
         std::vector<uuids::uuid> listFlows() const;

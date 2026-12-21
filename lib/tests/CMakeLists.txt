@@ -73,9 +73,28 @@ target_link_libraries(mxl-event-ipc-worker
             mxl::mxl
     )
 add_dependencies(mxl-tests mxl-event-ipc-worker)
+
+# Helper process for the tests of a writer that crashed.
+add_executable(mxl-writer-crash-worker)
+target_sources(mxl-writer-crash-worker
+        PRIVATE
+            writer_crash_worker.cpp
+    )
+target_compile_features(mxl-writer-crash-worker
+        PRIVATE
+            cxx_std_20
+    )
+target_link_libraries(mxl-writer-crash-worker
+        PRIVATE
+            mxl::mxl
+    )
+add_dependencies(mxl-tests mxl-writer-crash-worker)
+
 target_compile_definitions(mxl-tests
         PRIVATE
             MXL_EVENT_IPC_WORKER="$<TARGET_FILE:mxl-event-ipc-worker>"
+            MXL_WRITER_CRASH_WORKER="$<TARGET_FILE:mxl-writer-crash-worker>"
+            MXL_TEST_PAYLOAD_BACKEND_DIR="$<TARGET_FILE_DIR:mxl-test-payload-test-file>"
     )
 
 # Enable testing using CTest
