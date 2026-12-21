@@ -297,6 +297,65 @@ TEST_CASE("CUDA payload : Writer and reader in one process", "[cuda payload]")
     mxlDestroyInstance(readerInstance);
 }
 
+TEST_CASE("CUDA payload : A reader gets a grain's slices as they are committed", "[cuda payload]")
+{
+    if (mxl::tests::cuda::deviceCount() == 0)
+    {
+        SKIP("No CUDA device.");
+    }
+    auto const domain = Domain{};
+    auto writer = CudaWriter{domain.path(), deviceOptions(mxl::tests::cuda::deviceUuid(0))};
+    auto layout = mxlGrainStorageLayout{};
+    REQUIRE(mxlFlowWriterGetStorageLayout(writer.writer(), &layout) == MXL_STATUS_OK);
+    auto writerSlots = std::vector<mxlGrainStorage>(layout.slotCount);
+    REQUIRE(mxlFlowWriterMapSlots(writer.writer(), layout.slotCount, writerSlots.data()) == MXL_STATUS_OK);
+
+    auto readerInstance = mxlCreateInstance(domain.path().string().c_str(), "");
+    REQUIRE(readerInstance != nullptr);
+    mxlFlowReader reader = nullptr;
+    REQUIRE(mxlCreateFlowReader(readerInstance, V210_FLOW_ID, "", &reader) == MXL_STATUS_OK);
+    auto readerSlots = std::vector<mxlGrainStorage>(layout.slotCount);
+    REQUIRE(mxlFlowReaderMapSlots(reader, layout.slotCount, readerSlots.data()) == MXL_STATUS_OK);
+
+    // The writer fills and commits the first half of the slices of a grain.
+    auto const rate = writer.configInfo().common.grainRate;
+    auto const index = mxlGetCurrentIndex(&rate);
+    auto grainInfo = mxlGrainInfo{};
+    auto slot = std::uint32_t{0};
+    REQUIRE(mxlFlowWriterOpenGrainSlot(writer.writer(), index, &grainInfo, &slot) == MXL_STATUS_OK);
+    auto const half = static_cast<std::uint16_t>(grainInfo.totalSlices / 2U);
+    REQUIRE(half > 0U);
+    auto const pitch = layout.planes[0].pitch;
+    auto* const payload = static_cast<std::uint8_t*>(mxlGetCudaGrainStorage(&writerSlots[slot]).pointer);
+    REQUIRE(::cudaMemset(payload, 0x5A, half * pitch) == cudaSuccess);
+    REQUIRE(::cudaDeviceSynchronize() == cudaSuccess);
+    grainInfo.validSlices = half;
+    REQUIRE(mxlFlowWriterCommitGrain(writer.writer(), &grainInfo) == MXL_STATUS_OK);
+
+    // The reader gets those slices, in the slot the writer used, and not yet the whole grain.
+    auto readInfo = mxlGrainInfo{};
+    auto readSlot = std::uint32_t{0};
+    REQUIRE(mxlFlowReaderGetGrainSlot(reader, index, half, 0U, &readInfo, &readSlot) == MXL_STATUS_OK);
+    REQUIRE(readSlot == slot);
+    REQUIRE(readInfo.validSlices == half);
+    requireDeviceBytes(mxlGetCudaGrainStorage(&readerSlots[readSlot]).pointer, half * pitch, 0x5A);
+    REQUIRE(mxlFlowReaderGetGrainSlot(reader, index, MXL_GRAIN_VALID_SLICES_ALL, 0U, &readInfo, &readSlot) == MXL_ERR_OUT_OF_RANGE_TOO_EARLY);
+
+    // The writer completes the grain, which the reader then gets whole.
+    REQUIRE(mxlFlowWriterOpenGrainSlot(writer.writer(), index, &grainInfo, &slot) == MXL_STATUS_OK);
+    REQUIRE(grainInfo.validSlices == half);
+    REQUIRE(::cudaMemset(payload + (half * pitch), 0x5A, grainInfo.grainSize - (half * pitch)) == cudaSuccess);
+    REQUIRE(::cudaDeviceSynchronize() == cudaSuccess);
+    grainInfo.validSlices = grainInfo.totalSlices;
+    REQUIRE(mxlFlowWriterCommitGrain(writer.writer(), &grainInfo) == MXL_STATUS_OK);
+    REQUIRE(mxlFlowReaderGetGrainSlot(reader, index, MXL_GRAIN_VALID_SLICES_ALL, 0U, &readInfo, &readSlot) == MXL_STATUS_OK);
+    REQUIRE(readInfo.validSlices == readInfo.totalSlices);
+    requireDeviceBytes(mxlGetCudaGrainStorage(&readerSlots[readSlot]).pointer, readInfo.grainSize, 0x5A);
+
+    REQUIRE(mxlReleaseFlowReader(readerInstance, reader) == MXL_STATUS_OK);
+    mxlDestroyInstance(readerInstance);
+}
+
 TEST_CASE("CUDA payload : Reader in another container", "[cuda container]")
 {
     auto const script = std::filesystem::path{MXL_CUDA_CROSS_CONTAINER_SCRIPT};
