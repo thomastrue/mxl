@@ -139,6 +139,17 @@ extern "C"
          * during the call that receives this structure.
          */
         char const* flowDefinition;
+        /**
+         * The device and inode of the flow's data file, which identify this instance of the flow: a flow deleted and
+         * created again with the same ID has another, and publishing a flow, which renames its directory, keeps them.
+         * A writer's prepare() and a reader's open() of the same instance receive the same values, and a writer
+         * that libmxl refuses because the flow already has one receives those of its own data file, which is never
+         * published. A backend that keeps state per flow in a process, to share it between a writer and readers,
+         * keys it by these and not by the flow directory.
+         */
+        uint64_t flowDataDevice;
+        /** See flowDataDevice. */
+        uint64_t flowDataInode;
     } mxlPayloadBackendFlowInfo;
 
     /**

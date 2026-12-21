@@ -257,17 +257,26 @@ namespace mxl::lib
 
         /**
          * Describe a discrete flow to a backend.
+         * \param[in] flowData The flow, whose data file identifies it.
          * \param[in] info The flow info.
          * \param[in] slicesPerGrain The number of slices in a grain.
          * \param[in] mode The access this process needs.
          * \param[in] grainPayloadSize The size in bytes of the payload of one grain.
          * \param[in] flowDef The flow definition. The result points to it, so it must outlive the result.
          * \return The flow description for the backend.
+         * \throws PayloadStorageError if the identity of the flow's data file cannot be read.
          */
-        mxlPayloadBackendFlowInfo makeBackendFlowInfo(mxlFlowInfo const& info, std::size_t slicesPerGrain, AccessMode mode,
+        mxlPayloadBackendFlowInfo makeBackendFlowInfo(FlowData const& flowData, mxlFlowInfo const& info, std::size_t slicesPerGrain, AccessMode mode,
             std::uint64_t grainPayloadSize, std::string const& flowDef)
         {
+            auto const identity = flowData.fileIdentity();
+            if (!identity.has_value())
+            {
+                throw PayloadStorageError{MXL_ERR_INTERNAL, "Cannot read the identity of the flow's data file."};
+            }
             auto result = mxlPayloadBackendFlowInfo{};
+            result.flowDataDevice = identity->device;
+            result.flowDataInode = identity->inode;
             result.structSize = sizeof(mxlPayloadBackendFlowInfo);
             result.grainCount = info.config.discrete.grainCount;
             result.grainPayloadSize = grainPayloadSize;
@@ -439,7 +448,7 @@ namespace mxl::lib
             // The backend allocates and writes its files while the flow is still in the temporary directory, so
             // that the flow is complete when it is published.
             writePayloadDescriptor(tempDirectory, storageSpec, backendApi->storageType);
-            auto const backendInfo = makeBackendFlowInfo(info, grainNumOfSlices, AccessMode::READ_WRITE, grainPayloadSize, flowDef);
+            auto const backendInfo = makeBackendFlowInfo(*flowData, info, grainNumOfSlices, AccessMode::READ_WRITE, grainPayloadSize, flowDef);
             flowData->setPayloadStorage(PluginPayloadStorage::prepare(*backendApi, backendInfo, storageSpec.backendOptions, tempDirectory, finalDir));
         }
         else
@@ -710,7 +719,8 @@ namespace mxl::lib
         auto const grainPayloadSize = (grainCount > 0U) ? flowData->grainInfoAt(0)->grainSize : 0U;
         auto const slicesPerGrain = (grainCount > 0U) ? flowData->grainInfoAt(0)->totalSlices : 0U;
         auto const flowDef = readFlowDefinition(flowDir);
-        auto const backendInfo = makeBackendFlowInfo(*flowData->flowInfo(), slicesPerGrain, flowData->accessMode(), grainPayloadSize, flowDef);
+        auto const backendInfo = makeBackendFlowInfo(
+            *flowData, *flowData->flowInfo(), slicesPerGrain, flowData->accessMode(), grainPayloadSize, flowDef);
         mxlPayloadBackendApi const* api = nullptr;
         try
         {

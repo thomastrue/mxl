@@ -812,3 +812,49 @@ TEST_CASE_PERSISTENT_FIXTURE(mxl::tests::mxlDomainFixture, "Grain storage : Mapp
     mxlDestroyInstance(readerInstance);
     mxlDestroyInstance(writerInstance);
 }
+
+TEST_CASE_PERSISTENT_FIXTURE(mxl::tests::mxlDomainFixture, "Grain storage : A reader of a flow created again receives no descriptors",
+    "[mxl flows][grain storage]")
+{
+    auto const flowDef = mxl::tests::readFile("data/two_plane_flow.json");
+    auto const flowDir = mxl::lib::makeFlowDirectoryName(domain, TWO_PLANE_FLOW_ID);
+    auto const writerInstance = mxlCreateInstance(domain.string().c_str(), "");
+    auto const readerInstance = mxlCreateInstance(domain.string().c_str(), "");
+    REQUIRE(writerInstance != nullptr);
+    REQUIRE(readerInstance != nullptr);
+
+    // A reader opens the flow, and maps nothing yet.
+    mxlFlowWriter first = nullptr;
+    auto configInfo = mxlFlowConfigInfo{};
+    REQUIRE(mxlCreateFlowWriter(writerInstance, flowDef.c_str(), MEMFD_BACKEND_OPTIONS, &first, &configInfo, nullptr) == MXL_STATUS_OK);
+    mxlFlowReader reader = nullptr;
+    REQUIRE(mxlCreateFlowReader(readerInstance, TWO_PLANE_FLOW_ID, "", &reader) == MXL_STATUS_OK);
+    auto layout = mxlGrainStorageLayout{};
+    REQUIRE(mxlFlowReaderGetStorageLayout(reader, &layout) == MXL_STATUS_OK);
+
+    // The flow is deleted and created again, with the same ID, by another writer, whose socket is at the same path.
+    REQUIRE(mxlReleaseFlowWriter(writerInstance, first) == MXL_STATUS_OK);
+    std::filesystem::remove_all(flowDir);
+    mxlFlowWriter second = nullptr;
+    REQUIRE(mxlCreateFlowWriter(writerInstance, flowDef.c_str(), MEMFD_BACKEND_OPTIONS, &second, &configInfo, nullptr) == MXL_STATUS_OK);
+    REQUIRE(std::filesystem::exists(flowDir / "payload.sock"));
+
+    // The reader's grain headers describe the flow it opened, so it does not get the new flow's payload.
+    auto slots = std::vector<mxlGrainStorage>(layout.slotCount);
+    REQUIRE(mxlFlowReaderMapSlots(reader, layout.slotCount, slots.data()) == MXL_ERR_INVALID_STATE);
+
+    // A reader of the new flow does. It needs an instance of its own, since an instance gives its existing reader of
+    // a flow ID to a new request for it.
+    auto const newReaderInstance = mxlCreateInstance(domain.string().c_str(), "");
+    REQUIRE(newReaderInstance != nullptr);
+    mxlFlowReader newReader = nullptr;
+    REQUIRE(mxlCreateFlowReader(newReaderInstance, TWO_PLANE_FLOW_ID, "", &newReader) == MXL_STATUS_OK);
+    REQUIRE(mxlFlowReaderMapSlots(newReader, layout.slotCount, slots.data()) == MXL_STATUS_OK);
+
+    REQUIRE(mxlReleaseFlowReader(newReaderInstance, newReader) == MXL_STATUS_OK);
+    REQUIRE(mxlReleaseFlowReader(readerInstance, reader) == MXL_STATUS_OK);
+    REQUIRE(mxlReleaseFlowWriter(writerInstance, second) == MXL_STATUS_OK);
+    mxlDestroyInstance(newReaderInstance);
+    mxlDestroyInstance(readerInstance);
+    mxlDestroyInstance(writerInstance);
+}

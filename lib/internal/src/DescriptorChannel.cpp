@@ -31,8 +31,14 @@ namespace mxl::lib
         /** Identifies the messages of the channel. The characters "MXLD" in little-endian order. */
         constexpr auto CHANNEL_MAGIC = std::uint32_t{0x444C584DU};
 
-        /** Version of the channel protocol. */
-        constexpr auto CHANNEL_VERSION = std::uint32_t{1U};
+        /** Version of the channel protocol. Version 2 names the flow instance in the request. */
+        constexpr auto CHANNEL_VERSION = std::uint32_t{2U};
+
+        /** Reply status: the descriptors follow. */
+        constexpr auto STATUS_OK = std::uint32_t{0U};
+
+        /** Reply status: the server serves another instance of the flow than the request names. No descriptors. */
+        constexpr auto STATUS_OTHER_FLOW = std::uint32_t{1U};
 
         /** Most descriptors in one message. The kernel accepts up to 253 (SCM_MAX_FD). */
         constexpr auto DESCRIPTORS_PER_MESSAGE = std::size_t{250U};
@@ -134,6 +140,8 @@ namespace mxl::lib
         {
             std::uint32_t magic;
             std::uint32_t version;
+            std::uint64_t flowDevice; ///< The device of the data file of the flow the client opened.
+            std::uint64_t flowInode;  ///< The inode of that file.
         };
 
         /** The header of each reply message. The descriptors travel in the control data. */
@@ -143,6 +151,8 @@ namespace mxl::lib
             std::uint32_t version;
             std::uint32_t total;  ///< Number of descriptors in the whole reply.
             std::uint32_t offset; ///< Index of the first descriptor of this message in the whole reply.
+            std::uint32_t status; ///< STATUS_OK, or STATUS_OTHER_FLOW.
+            std::uint32_t reserved;
         };
 
         /**
@@ -312,6 +322,7 @@ namespace mxl::lib
         }
         _socketDevice = static_cast<std::uint64_t>(bound.st_dev);
         _socketInode = static_cast<std::uint64_t>(bound.st_ino);
+        _flow = FileIdentity{.device = static_cast<std::uint64_t>(reference.st_dev), .inode = static_cast<std::uint64_t>(reference.st_ino)};
 
         _thread = std::thread{[this]()
             {
@@ -460,18 +471,23 @@ namespace mxl::lib
                     MXL_WARN("Ignoring an invalid request on the payload descriptor socket.");
                     return false;
                 }
+                client.otherFlow = (FileIdentity{.device = request.flowDevice, .inode = request.flowInode} != _flow);
                 client.replying = true;
             }
         }
 
+        // A client of another flow instance gets one message without descriptors.
+        auto const total = client.otherFlow ? std::size_t{0} : _descriptors.size();
         do
         {
-            auto const count = std::min(DESCRIPTORS_PER_MESSAGE, _descriptors.size() - client.sent);
+            auto const count = std::min(DESCRIPTORS_PER_MESSAGE, total - client.sent);
             auto header = ReplyHeader{
                 .magic = CHANNEL_MAGIC,
                 .version = CHANNEL_VERSION,
-                .total = static_cast<std::uint32_t>(_descriptors.size()),
+                .total = static_cast<std::uint32_t>(total),
                 .offset = static_cast<std::uint32_t>(client.sent),
+                .status = client.otherFlow ? STATUS_OTHER_FLOW : STATUS_OK,
+                .reserved = 0U,
             };
             auto data = iovec{.iov_base = &header, .iov_len = sizeof(header)};
             auto control = ControlBuffer{};
@@ -507,11 +523,11 @@ namespace mxl::lib
             }
             client.sent += count;
         }
-        while (client.sent < _descriptors.size());
+        while (client.sent < total);
         return false;
     }
 
-    std::vector<UniqueFd> receiveDescriptors(std::filesystem::path const& socketPath)
+    std::vector<UniqueFd> receiveDescriptors(std::filesystem::path const& socketPath, FileIdentity const& flow)
     {
         auto const socket = makeSocket();
         if (socket.get() < 0)
@@ -531,7 +547,7 @@ namespace mxl::lib
             throw std::system_error{error, std::generic_category(), "Cannot connect to the payload descriptor socket " + socketPath.string()};
         }
 
-        auto const request = Request{.magic = CHANNEL_MAGIC, .version = CHANNEL_VERSION};
+        auto const request = Request{.magic = CHANNEL_MAGIC, .version = CHANNEL_VERSION, .flowDevice = flow.device, .flowInode = flow.inode};
         auto sent = ssize_t{0};
         do
         {
@@ -584,9 +600,15 @@ namespace mxl::lib
                 }
             }
 
+            if ((received == static_cast<ssize_t>(sizeof(header))) && (header.magic == CHANNEL_MAGIC) && (header.version == CHANNEL_VERSION) &&
+                (header.status == STATUS_OTHER_FLOW))
+            {
+                throw OtherFlowInstanceError{
+                    "The writer serving " + socketPath.string() + " serves another instance of the flow: it was deleted and created again."};
+            }
             if ((received != static_cast<ssize_t>(sizeof(header))) || ((message.msg_flags & MSG_CTRUNC) != 0) || (header.magic != CHANNEL_MAGIC) ||
-                (header.version != CHANNEL_VERSION) || (header.offset != firstNew) || ((firstNew > 0U) && (header.total != total)) ||
-                (result.size() > header.total))
+                (header.version != CHANNEL_VERSION) || (header.status != STATUS_OK) || (header.offset != firstNew) ||
+                ((firstNew > 0U) && (header.total != total)) || (result.size() > header.total))
             {
                 throw std::runtime_error{"Received an invalid reply on the payload descriptor socket " + socketPath.string()};
             }

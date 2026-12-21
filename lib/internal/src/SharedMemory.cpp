@@ -120,6 +120,11 @@ namespace mxl::lib
         }
     }
 
+    std::optional<FileIdentity> SharedMemoryBase::fileIdentity() const noexcept
+    {
+        return fileIdentityOf(_fd);
+    }
+
     void SharedMemoryBase::touch()
     {
         // Update the file times

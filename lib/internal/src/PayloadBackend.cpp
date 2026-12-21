@@ -360,7 +360,7 @@ namespace mxl::lib
             throw PayloadStorageError{status, fmt::format("Payload backend '{}' failed to prepare the flow storage.", api.name)};
         }
         auto result = std::unique_ptr<PluginPayloadStorage>{
-            new PluginPayloadStorage{api, instance, info.grainCount, {}}
+            new PluginPayloadStorage{api, instance, info.grainCount, {}, {}}
         };
         if (result->sharesDescriptors())
         {
@@ -378,16 +378,18 @@ namespace mxl::lib
             throw PayloadStorageError{status, fmt::format("Payload backend '{}' failed to open the flow storage.", api.name)};
         }
         return std::unique_ptr<PluginPayloadStorage>{
-            new PluginPayloadStorage{api, instance, info.grainCount, flowDir}
+            new PluginPayloadStorage{
+                                     api, instance, info.grainCount, flowDir, FileIdentity{.device = info.flowDataDevice, .inode = info.flowDataInode}}
         };
     }
 
     PluginPayloadStorage::PluginPayloadStorage(mxlPayloadBackendApi const& api, mxlPayloadBackendInstance instance, std::size_t slotCount,
-        std::filesystem::path readerFlowDir) noexcept
+        std::filesystem::path readerFlowDir, FileIdentity readerFlow) noexcept
         : _api{&api}
         , _instance{instance}
         , _slotCount{slotCount}
         , _readerFlowDir{std::move(readerFlowDir)}
+        , _readerFlow{readerFlow}
         , _server{}
         , _descriptorsMutex{}
         , _descriptorsReceived{false}
@@ -448,7 +450,12 @@ namespace mxl::lib
         auto received = std::vector<UniqueFd>{};
         try
         {
-            received = receiveDescriptors(_readerFlowDir / PAYLOAD_SOCKET_FILE_NAME);
+            received = receiveDescriptors(_readerFlowDir / PAYLOAD_SOCKET_FILE_NAME, _readerFlow);
+        }
+        catch (OtherFlowInstanceError const& e)
+        {
+            // The reader's grain headers describe the flow it opened, whose payload is gone.
+            throw PayloadStorageError{MXL_ERR_INVALID_STATE, fmt::format("The flow was deleted and created again since it was opened: {}", e.what())};
         }
         catch (std::exception const& e)
         {

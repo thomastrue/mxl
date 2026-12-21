@@ -516,3 +516,58 @@ TEST_CASE("CUDA payload : Invalid options", "[cuda payload]")
 
     mxlDestroyInstance(instance);
 }
+
+TEST_CASE("CUDA payload : A flow created again in the process has its own allocation", "[cuda payload]")
+{
+    if (mxl::tests::cuda::deviceCount() == 0)
+    {
+        SKIP("No CUDA device.");
+    }
+    auto const uuid = mxl::tests::cuda::deviceUuid(0);
+    auto const domain = Domain{};
+    auto const flowDir = domain.path() / (std::string{V210_FLOW_ID} + ".mxl-flow");
+
+    // A writer, and a reader in the same process, which shares the writer's allocation.
+    auto first = CudaWriter{domain.path(), deviceOptions(uuid)};
+    auto layout = mxlGrainStorageLayout{};
+    REQUIRE(mxlFlowWriterGetStorageLayout(first.writer(), &layout) == MXL_STATUS_OK);
+    auto firstSlots = std::vector<mxlGrainStorage>(layout.slotCount);
+    REQUIRE(mxlFlowWriterMapSlots(first.writer(), layout.slotCount, firstSlots.data()) == MXL_STATUS_OK);
+    first.writeGrain(firstSlots, 0x11);
+    auto* const oldReaderInstance = mxlCreateInstance(domain.path().string().c_str(), "");
+    REQUIRE(oldReaderInstance != nullptr);
+    auto oldReader = mxlFlowReader{nullptr};
+    REQUIRE(mxlCreateFlowReader(oldReaderInstance, V210_FLOW_ID, "", &oldReader) == MXL_STATUS_OK);
+    auto oldReaderSlots = std::vector<mxlGrainStorage>(layout.slotCount);
+    REQUIRE(mxlFlowReaderMapSlots(oldReader, layout.slotCount, oldReaderSlots.data()) == MXL_STATUS_OK);
+
+    // The writer is released and the flow deleted, while the reader still holds the allocation, then the flow is
+    // created again with the same ID.
+    first.release();
+    std::filesystem::remove_all(flowDir);
+    auto second = CudaWriter{domain.path(), deviceOptions(uuid)};
+    auto secondSlots = std::vector<mxlGrainStorage>(layout.slotCount);
+    REQUIRE(mxlFlowWriterMapSlots(second.writer(), layout.slotCount, secondSlots.data()) == MXL_STATUS_OK);
+    auto const index = second.writeGrain(secondSlots, 0x22);
+
+    // A new reader in this process shares the new writer's allocation, not the one the old reader still holds.
+    auto* const newReaderInstance = mxlCreateInstance(domain.path().string().c_str(), "");
+    REQUIRE(newReaderInstance != nullptr);
+    auto newReader = mxlFlowReader{nullptr};
+    REQUIRE(mxlCreateFlowReader(newReaderInstance, V210_FLOW_ID, "", &newReader) == MXL_STATUS_OK);
+    auto newReaderSlots = std::vector<mxlGrainStorage>(layout.slotCount);
+    REQUIRE(mxlFlowReaderMapSlots(newReader, layout.slotCount, newReaderSlots.data()) == MXL_STATUS_OK);
+    for (auto i = std::size_t{0}; i < newReaderSlots.size(); ++i)
+    {
+        REQUIRE(mxlGetCudaGrainStorage(&newReaderSlots[i]).pointer == mxlGetCudaGrainStorage(&secondSlots[i]).pointer);
+    }
+    auto grainInfo = mxlGrainInfo{};
+    auto slot = std::uint32_t{0};
+    REQUIRE(mxlFlowReaderGetGrainSlot(newReader, index, MXL_GRAIN_VALID_SLICES_ALL, 0U, &grainInfo, &slot) == MXL_STATUS_OK);
+    requireDeviceBytes(mxlGetCudaGrainStorage(&newReaderSlots[slot]).pointer, grainInfo.grainSize, 0x22);
+
+    REQUIRE(mxlReleaseFlowReader(newReaderInstance, newReader) == MXL_STATUS_OK);
+    REQUIRE(mxlReleaseFlowReader(oldReaderInstance, oldReader) == MXL_STATUS_OK);
+    mxlDestroyInstance(newReaderInstance);
+    mxlDestroyInstance(oldReaderInstance);
+}

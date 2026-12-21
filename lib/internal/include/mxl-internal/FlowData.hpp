@@ -4,8 +4,10 @@
 #pragma once
 
 #include <cstddef>
+#include <optional>
 #include <stdexcept>
 #include <mxl/platform.h>
+#include "FileIdentity.hpp"
 #include "Flow.hpp"
 #include "SharedMemory.hpp"
 
@@ -47,6 +49,13 @@ namespace mxl::lib
 
         bool isExclusive() const;
         bool makeExclusive();
+
+        /**
+         * \return The identity of the flow's data file, which identifies this instance of the flow: a flow deleted
+         *      and created again with the same ID has another. Nothing if the flow is not mapped.
+         */
+        [[nodiscard]]
+        std::optional<FileIdentity> fileIdentity() const noexcept;
 
         virtual ~FlowData();
 
