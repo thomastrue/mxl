@@ -9,6 +9,10 @@ if (NOT TARGET picojson::picojson)
     find_package(picojson REQUIRED)
 endif()
 
+if (NOT TARGET fmt::fmt)
+    find_package(fmt CONFIG REQUIRED)
+endif()
+
 # The header of the storage type the backend reports, cuda-device-pointer, which applications include to read the
 # device and the slots' device pointers from MXL's reserved bytes. It needs MXL's headers, not CUDA's, and is installed
 # with the backend, not with libmxl, whose headers know nothing of CUDA.
@@ -63,11 +67,15 @@ target_include_directories(mxl-payload-cuda-linear
             ${picojson_INCLUDE_DIR}
     )
 
-# The backend loads libcuda.so.1 with dlopen at run time, so it has no build-time dependency on the CUDA toolkit.
+# The backend loads libcuda.so.1 with dlopen at run time, so it has no build-time dependency on the CUDA toolkit. It
+# parses its options and its descriptor with mxl::lib::parseJson(), which needs fmt, and links
+# mxl-restrict-picojson-parse, as libmxl does, so that picojson's own parse functions do not compile.
 target_link_libraries(mxl-payload-cuda-linear
         PRIVATE
             mxl-cuda-device-pointer-headers
             picojson::picojson
+            fmt::fmt
+            mxl-restrict-picojson-parse
             ${CMAKE_DL_LIBS}
     )
 

@@ -220,7 +220,10 @@ namespace mxl::lib
                 throw PayloadStorageError{MXL_ERR_INVALID_STATE, fmt::format("The flow has no readable payload descriptor at {}.", path.string())};
             }
 
-            auto const text = std::string{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
+            // Read one byte more than parseJson() accepts, so that it reports a file that is too large.
+            auto text = std::string(JsonLimits{}.maxInputSize + 1U, '\0');
+            in.read(text.data(), static_cast<std::streamsize>(text.size()));
+            text.resize(static_cast<std::size_t>(in.gcount()));
             auto parsed = picojson::value{};
             auto const error = parseJson(parsed, text);
             if (!error.empty() || !parsed.is<picojson::object>())
